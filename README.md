@@ -67,6 +67,8 @@ modules:
   - name: app
     build-commands:
       - mkdir -p /app/lib/flatpark-spawn   # the mount point must exist
+      # for `flatpak run --command=flatpark-spawn APP check|set ...`
+      - ln -s /app/lib/flatpark-spawn/bin/flatpark-spawn /app/bin/flatpark-spawn
       # ...
 ```
 
@@ -123,26 +125,42 @@ itself. Only `off` together with removing the permission is a boundary.
 0.2 had only `full`. An app without its own entry now runs at `fallback`;
 set `default: full` to keep 0.2's behaviour.
 
-### Changing levels: `flatpark-spawn set` and `check APP-ID`
+### Changing levels: `set` and `check APP-ID`
 
 The FlatPark manager does this in its window. On the command line, run
-the extension's binary on the host (once, a link to it in your PATH; use
-`/var/lib/flatpak` for a system installation, `aarch64` on ARM):
+flatpark-spawn through an app that has the extension, VS Code here; it
+does the work on the host, for that app or any other:
 
 ```sh
-ln -s ~/.local/share/flatpak/runtime/org.flatpark.Spawn/x86_64/1/active/files/bin/flatpark-spawn ~/.local/bin/
+flatpak run --command=flatpark-spawn com.visualstudio.code check com.visualstudio.code
+flatpak run --command=flatpark-spawn com.visualstudio.code set com.visualstudio.code level=listed forward+=node
 ```
 
-```
-flatpark-spawn set com.visualstudio.code level=listed forward+=git forward+=gh
-flatpark-spawn set com.visualstudio.code shims-=nvim local+=python3
-flatpark-spawn set com.visualstudio.code level=default   # follow default: again
-flatpark-spawn set com.visualstudio.code --reset          # remove its entry altogether
-flatpark-spawn set --default level=explicit
-flatpark-spawn set --default level=unset                  # remove default: (fallback)
-flatpark-spawn check com.visualstudio.code
+More examples, shortened with
+`alias fps='flatpak run --command=flatpark-spawn com.visualstudio.code'`:
+
+```sh
+fps set com.visualstudio.code shims-=nvim local+=python3
+fps set com.visualstudio.code level=default   # follow default: again
+fps set com.visualstudio.code --reset          # remove its entry altogether
+fps set --default level=explicit
+fps set --default level=unset                  # remove default: (fallback)
 ```
 
+- The app you run it through must be able to reach the host, that is have
+  `--talk-name=org.freedesktop.Flatpak`. An app without it (level `off`,
+  or as FlatPark apps come by default) cannot: the command exits 2 and
+  says what to run instead. Either give the app the permission
+  (`flatpak override --user --talk-name=org.freedesktop.Flatpak
+  com.visualstudio.code`) and run it again, or give it the permission for
+  this one run only:
+
+  ```sh
+  flatpak run --talk-name=org.freedesktop.Flatpak --command=flatpark-spawn com.visualstudio.code set com.visualstudio.code level=listed
+  ```
+
+  Setting a level then grants or removes the permission as the level needs
+  (see below).
 - `level=LEVEL`; `level=default` removes the app's own level;
   `--reset` removes the app's whole entry (`apps.<id>`), and
   `set --default level=unset` removes `default:` itself.
@@ -153,12 +171,12 @@ flatpark-spawn check com.visualstudio.code
   the app inherits writes `-NAME` in its own list, adding it back removes
   the `-NAME`. A list that becomes empty is removed, and so is an app entry
   with nothing left in it.
-- It edits config.yaml in place: your comments, the order of the keys and
-  the layout of everything else stay as they are (new keys go after their
-  siblings, new lists as `[a, b]`). It does not touch a file with an error
-  (fix it first; `flatpark-spawn check` shows it), and writes the file
+- It edits the host's config.yaml in place: your comments, the order of
+  the keys and the layout of everything else stay as they are (new keys go
+  after their siblings, new lists as `[a, b]`). It does not touch a file
+  with an error (fix it first; `check` shows it), and writes the file
   atomically.
-- Setting an app's level also sets its permission, with
+- Setting an app's level also sets its permission, with the host's
   `flatpak override --user`: `off` removes
   `--talk-name=org.freedesktop.Flatpak`, any other level grants it (if the
   app does not have it already). Lists alone do not touch permissions,
@@ -174,15 +192,21 @@ flatpark-spawn check com.visualstudio.code
   `explicit` after a restart (at `explicit` the app asks the host only
   through shims and explicit calls, so a wider level would otherwise wait
   for the next of those).
-- Inside an app, `set` refuses (exit 2): run it on the host, or use the
-  FlatPark manager.
+- `--command=flatpark-spawn` needs the command in the app's `PATH`; apps
+  using the extension link it there (see [Using it in an
+  app](#using-it-in-an-app)). For one that does not, use
+  `--command=/app/lib/flatpark-spawn/bin/flatpark-spawn`.
 
-`flatpark-spawn check APP-ID`, on the host, shows the app's level and
-where it comes from (`apps.<id>.level` or `default:`), its lists with what
-is inherited from the global ones, whether its permission matches the
-level, and the host side's [status file](#configuration-and-shims): what
-it found on the host for each `forward` and shim name. It exits 1 when
-something is marked ✗.
+`check APP-ID` shows the app's level and where it comes from
+(`apps.<id>.level` or `default:`), its lists with what is inherited from
+the global ones, whether its permission matches the level, and the host
+side's [status file](#configuration-and-shims): what it found on the host
+for each `forward` and shim name. It exits 1 when something is marked ✗.
+
+On the host directly, the same binary does the same without `flatpak run`:
+it is in the extension's deployment,
+`~/.local/share/flatpak/runtime/org.flatpark.Spawn/x86_64/1/active/files/bin/flatpark-spawn`
+(`/var/lib/flatpak/...` for a system installation, `aarch64` on ARM).
 
 ## What runs where
 
@@ -300,9 +324,11 @@ apps:
   with:
 
 ```
-$ flatpark-spawn check
+$ flatpak run --command=flatpark-spawn com.visualstudio.code check
 config: ~/.config/flatpark-spawn/config.yaml (found)
 
+default                fallback
+this app               listed (com.visualstudio.code, from apps.com.visualstudio.code)
 use_login_shell_path   ✓ 14 directories (login shell in ~)
 include_path
   ✓ /opt/tools/bin
@@ -312,12 +338,17 @@ exclude_path
 shims
   ✓ nvim → /usr/bin/nvim
   ✗ rg   not in the search path; not created
+
+in this app (/run/user/1000/app/com.visualstudio.code/flatpark-spawn/shims)
+  nvim
 ```
 
-Run it on the host, or in an app (`/app/lib/flatpark-spawn/bin/flatpark-spawn
-check`), where it also shows the app's level and its current shims. It
-exits 1 when something is marked ✗ or the file has an error.
-`flatpark-spawn -- check` runs a host command named `check`.
+It shows the configuration as the host side reads it, and for the app it
+runs in, its level and its current shims (the app needs the permission;
+`check APP-ID` above is about one app's policy instead). It exits 1 when
+something is marked ✗ or the file has an error. Run on the host directly,
+it shows the configuration only. `flatpark-spawn -- check` runs a host
+command named `check`.
 
 For each app, the host side also records what it found for the app's shims
 and `forward` names, its level and any error in the file, in
@@ -343,9 +374,9 @@ To switch flatpark-spawn off for one app, set its level to `off`, which
 also removes its permission:
 
 ```sh
-flatpark-spawn set <app-id> level=off
-# without flatpark-spawn on the host, the permission alone:
-flatpak override --user --no-talk-name=org.freedesktop.Flatpak <app-id>
+flatpak run --command=flatpark-spawn com.visualstudio.code set com.visualstudio.code level=off
+# or the permission alone:
+flatpak override --user --no-talk-name=org.freedesktop.Flatpak com.visualstudio.code
 ```
 
 ## The command
@@ -440,7 +471,10 @@ The tests of `flatpark-spawn set` run it with a temporary `HOME`, XDG
 directories and Flatpak installation (`FLATPAK_USER_DIR`,
 `FLATPAK_SYSTEM_DIR`, `FLATPAK_CONFIG_DIR`), calling `/usr/bin/flatpak` or
 a fake one through `FLATPARK_SPAWN_FLATPAK`: your config.yaml and
-overrides are never touched.
+overrides are never touched. `make e2e` also runs `set` and `check APP-ID`
+from inside the test apps (`flatpak run --command=flatpark-spawn`), with
+and without the permission, writing its own config.yaml and a Flatpak user
+directory of its own.
 
 `make e2e` builds the payload, the extension and two test apps
 (freedesktop 26.08 and GNOME 51), installs them from a temporary local
