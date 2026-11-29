@@ -236,6 +236,12 @@ func TestPolicyLevels(t *testing.T) {
 		{"full, local", "level full\nlocal fps-both\n", "spawnp", "fps-both", nil, "local: fps-both "},
 		{"an unknown level: explicit", "level everything\n", "spawnp", "fps-hostonly", nil, enoent},
 		{"too large: explicit", "level full\n" + strings.Repeat("local x\n", 2100), "spawnp", "fps-hostonly", nil, enoent},
+		// Longer than the library's cached copy (1 KiB), within the limit:
+		// read from the file each time, the same decisions.
+		{"a long policy", "level listed\n" + strings.Repeat("forward fps-other\n", 300) + "forward fps-hostonly\n",
+			"spawnp", "fps-hostonly", nil, "host: fps-hostonly argc=0"},
+		{"a long policy, not under forward", "level listed\n" + strings.Repeat("forward fps-other\n", 300),
+			"spawnp", "fps-hostonly", nil, enoent},
 	} {
 		env := w.env(path, "FLATPARK_SPAWN_SHIMS="+w.shims)
 		env[len(env)-2] = "FLATPARK_SPAWN_CACHE=" + policyDir(t, tc.policy)
@@ -255,19 +261,55 @@ func TestPolicyLevels(t *testing.T) {
 
 // TestPolicyReread: a new policy file (renamed over the old one, as the
 // command writes it) takes effect at the next exec of the same process; the
-// one before it came from the library's copy.
+// one before it came from the library's copy (or, for a policy longer than
+// that copy, from the file again).
 func TestPolicyReread(t *testing.T) {
 	w := setup(t)
-	dir := policyDir(t, "gen 1\nlevel full\n")
-	next := filepath.Join(dir, "next")
-	if err := os.WriteFile(next, []byte("gen 2\nlevel fallback\n"), 0o600); err != nil {
+	pad := strings.Repeat("local fps-other\n", 100) // beyond the cached 1 KiB
+	for _, tc := range []struct{ name, first, next string }{
+		{"short", "gen 1\nlevel full\n", "gen 2\nlevel fallback\n"},
+		{"long to short", "gen 1\nlevel full\n" + pad, "gen 2\nlevel fallback\n"},
+		{"short to long", "gen 1\nlevel full\n", "gen 2\nlevel fallback\n" + pad},
+	} {
+		dir := policyDir(t, tc.first)
+		next := filepath.Join(dir, "next")
+		if err := os.WriteFile(next, []byte(tc.next), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		env := w.env(w.sbin + ":/usr/bin:/bin")
+		env[len(env)-1] = "FLATPARK_SPAWN_CACHE=" + dir
+		out, errs, code := w.start(t, env, "repolicy", next, "fps-both")
+		if want := "host: fps-both argc=0\nhost: fps-both argc=0\nlocal: fps-both \n"; out != want || code != 0 {
+			t.Errorf("%s: got exit %d %q (stderr %q), want %q", tc.name, code, out, errs, want)
+		}
+	}
+}
+
+// TestNoBssOnlyPages: the library's zero-initialised data fits in the page
+// its initialised data ends in. A page of .bss alone makes the dynamic
+// loader map an anonymous region in every process the library is loaded in
+// (one more mmap, and its teardown at exit): with a 16 KiB static policy
+// copy that measured 10-20 us more per exec inside the sandbox (DESIGN.md,
+// 性能; .pi-task REPORT, 性能 A/B).
+func TestNoBssOnlyPages(t *testing.T) {
+	w := setup(t)
+	f, err := elf.Open(w.lib)
+	if err != nil {
 		t.Fatal(err)
 	}
-	env := w.env(w.sbin + ":/usr/bin:/bin")
-	env[len(env)-1] = "FLATPARK_SPAWN_CACHE=" + dir
-	out, errs, code := w.start(t, env, "repolicy", next, "fps-both")
-	if want := "host: fps-both argc=0\nhost: fps-both argc=0\nlocal: fps-both \n"; out != want || code != 0 {
-		t.Errorf("got exit %d %q (stderr %q), want %q", code, out, errs, want)
+	defer f.Close()
+	for _, p := range f.Progs {
+		if p.Type != elf.PT_LOAD || p.Flags&elf.PF_W == 0 {
+			continue
+		}
+		page := uint64(os.Getpagesize())
+		fileEnd := (p.Vaddr + p.Filesz + page - 1) / page
+		memEnd := (p.Vaddr + p.Memsz + page - 1) / page
+		t.Logf("RW segment: vaddr %#x, file %#x, memory %#x bytes", p.Vaddr, p.Filesz, p.Memsz)
+		if memEnd > fileEnd {
+			t.Errorf(".bss needs %d page(s) of its own (file part ends at %#x, memory at %#x)",
+				memEnd-fileEnd, p.Vaddr+p.Filesz, p.Vaddr+p.Memsz)
+		}
 	}
 }
 

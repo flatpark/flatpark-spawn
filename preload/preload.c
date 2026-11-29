@@ -354,7 +354,17 @@ static void make_ctx(struct fps_ctx *ctx, struct ctx_bufs *b, char *const envp[]
  * A writer that dies half-way (a vfork child killed) leaves the counter
  * odd: every later call reads the file, which costs a few microseconds and
  * is otherwise the same. Only async-signal-safe calls: stat, open, read,
- * fstat, close, and the atomic builtins. */
+ * fstat, close, and the atomic builtins.
+ *
+ * The copy holds up to POLICY_CACHED bytes, which a policy of a level and a
+ * few dozen names fits in; a longer one is read from the file at every
+ * exec (the same text, a few system calls more). Not FPS_POLICY_MAX: 16 KiB
+ * of .bss gives the library a page of its own that the dynamic loader maps
+ * in every process it is loaded in (and unmaps at exit), which measured
+ * 10-20 us more per exec inside the sandbox (seccomp-filtered system
+ * calls); see TestNoBssOnlyPages. */
+#define POLICY_CACHED 1024
+
 struct policy_key {
     dev_t dev;
     ino_t ino;
@@ -368,7 +378,7 @@ static struct {
     struct policy_key key;
     int level;
     size_t len;
-    char text[FPS_POLICY_MAX];
+    char text[POLICY_CACHED];
 } policy_cache;
 
 static void policy_key_of(const struct stat *st, struct policy_key *k) {
@@ -406,7 +416,7 @@ static const char *load_policy(char *const envp[], char *buf, int *level) {
     if (!(s1 & 1) && policy_cache.valid && policy_key_eq(&policy_cache.key, &k)) {
         size_t len = policy_cache.len;
         int lvl = policy_cache.level;
-        if (len < FPS_POLICY_MAX) {
+        if (len < POLICY_CACHED) {
             memcpy(buf, policy_cache.text, len);
             buf[len] = '\0';
             __atomic_thread_fence(__ATOMIC_ACQUIRE);
@@ -433,8 +443,8 @@ static const char *load_policy(char *const envp[], char *buf, int *level) {
     *level = fps_policy_level(buf);
 
     unsigned s = __atomic_load_n(&policy_cache.seq, __ATOMIC_RELAXED);
-    if (!(s & 1) && __atomic_compare_exchange_n(&policy_cache.seq, &s, s + 1, 0, __ATOMIC_ACQUIRE,
-                                                __ATOMIC_RELAXED)) {
+    if (len < POLICY_CACHED && !(s & 1) &&
+        __atomic_compare_exchange_n(&policy_cache.seq, &s, s + 1, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
         __atomic_thread_fence(__ATOMIC_RELEASE);
         policy_cache.key = k;
         policy_cache.level = *level;
