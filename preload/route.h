@@ -27,6 +27,26 @@ enum fps_route { FPS_LOCAL = 0, FPS_HOST = 1 };
 #define FPS_LOOKUP_NONE 0
 #define FPS_LOOKUP_ERROR (-1)
 
+/* Room for one path built by the functions below (fps_path_has,
+ * fps_cache_state): ctx->buf. Not on the stack: the exec hooks may run on
+ * a signal handler's alternate stack or a small thread stack (DESIGN.md,
+ * exec 路径的栈). */
+#define FPS_PATH_BUF 4096
+
+/* Timing shared with the command (internal/sandbox, which a Go test
+ * compares with these). */
+/* The command gives up a request to the host after this long
+ * (sandbox.AnswerTimeout): a lookup, a policy refresh, a socket. */
+#define FPS_ANSWER_TIMEOUT_MS 5000
+/* The library's own bound on that command, for when even its timer does
+ * not end it (stopped, stuck before Go's runtime runs): then it is
+ * killed. */
+#define FPS_HELPER_WAIT_MS (FPS_ANSWER_TIMEOUT_MS + 2000)
+/* A policy file older than this is refreshed before the next exec that
+ * routes by it (sandbox.PolicyRefresh): a wider configuration reaches an
+ * app whose old policy would never ask the host (DESIGN.md, 生效时间). */
+#define FPS_POLICY_REFRESH 30
+
 struct fps_ctx;
 typedef int (*fps_local_exists_fn)(const struct fps_ctx *, const char *name);
 typedef int (*fps_host_lookup_fn)(const struct fps_ctx *, const char *name);
@@ -45,6 +65,9 @@ struct fps_ctx {
     fps_local_exists_fn local_exists;
     fps_host_lookup_fn host_lookup;
     void *user;
+    /* FPS_PATH_BUF bytes of scratch for the paths built here; NULL: the
+     * cache and the sandbox's PATH count as empty. */
+    char *buf;
 };
 
 /* Decides an exec of `file` (as passed to execve/execvp/posix_spawn*).
@@ -86,7 +109,7 @@ int fps_in_shim_dir(const struct fps_ctx *ctx, const char *file);
 int fps_cache_state(const struct fps_ctx *ctx, const char *name, int local);
 
 /* Default local_exists: an executable regular file in ctx->path, the shim
- * directory left out (a shim is not the sandbox's own copy). */
+ * directory left out (a shim is not the sandbox's own copy). Uses ctx->buf. */
 int fps_path_has(const struct fps_ctx *ctx, const char *name);
 
 const char *fps_base_name(const char *path);

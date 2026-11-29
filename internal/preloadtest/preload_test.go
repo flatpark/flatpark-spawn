@@ -423,6 +423,7 @@ func TestNoHeapOrStdioImports(t *testing.T) {
 	allowed := map[string]string{
 		"dlsym":                            "constructor (resolve); afterwards only when a pointer is still NULL",
 		"setenv":                           "constructor only",
+		"__register_atfork":                "constructor only (pthread_atfork: the scratch block's claim after fork)",
 		"posix_spawn_file_actions_init":    "socket delegation, not on the exec path",
 		"posix_spawn_file_actions_adddup2": "socket delegation, not on the exec path",
 		"posix_spawn_file_actions_destroy": "socket delegation, not on the exec path",
@@ -433,5 +434,215 @@ func TestNoHeapOrStdioImports(t *testing.T) {
 		} else if why, ok := allowed[s.Name]; ok {
 			t.Logf("imports %s: %s", s.Name, why)
 		}
+	}
+}
+
+// levelPolicies: no policy file, and a policy at every level.
+var levelPolicies = []struct{ name, text string }{
+	{"no policy file", ""},
+	{"off", "level off\n"},
+	{"explicit", "level explicit\n"},
+	{"listed", "level listed\nforward fps-hostonly\n"},
+	{"fallback", "level fallback\n"},
+	{"full", "level full\n"},
+}
+
+// smallStackCases: what TestSmallStacks runs on each small stack. execve0
+// is execve(FILE, [ARGV0, ...]): with the bare name as argv[0] the file is
+// a PATH candidate, routed as the name (looked up where the level says so).
+var smallStackCases = []struct {
+	how, size string
+	args      []string
+}{
+	{"sig", "16384", []string{"execve", "/bin/true"}},
+	{"sig", "16384", []string{"execve0", "/bin/true", "true"}},
+	{"sig", "16384", []string{"execvp", "true"}},
+	{"sig", "16384", []string{"execl", "/bin/true"}},
+	{"sigfork", "16384", []string{"execve0", "/bin/true", "true"}},
+	{"thread", "32768", []string{"execve0", "/bin/true", "true"}},
+	{"thread", "32768", []string{"execvp", "true"}},
+	{"thread", "32768", []string{"spawnp", "true"}},
+}
+
+// TestSmallStacks: an exec in a signal handler on a small sigaltstack (a
+// crash handler: Crashpad, Breakpad), from a fork of that handler, and in
+// a thread with a small stack, each with an inaccessible page below the
+// stack, at every level. Before 0.3.1 every enabled hook took some 45 KiB
+// of stack first and died with SIGSEGV here (REVIEW-0.3, critical 1).
+func TestSmallStacks(t *testing.T) {
+	w := setup(t)
+	for _, lv := range levelPolicies {
+		env := w.env("/usr/bin:/bin", "FLATPARK_SPAWN_SHIMS="+w.shims)
+		env[5] = "FLATPARK_SPAWN_CACHE=" + policyDir(t, lv.text)
+		for _, tc := range smallStackCases {
+			out, errs, code := w.start(t, env, tc.how, append([]string{tc.size}, tc.args...)...)
+			if code != 0 || out != "" {
+				t.Errorf("%s: %s %s %v: exit %d %q (stderr %q)", lv.name, tc.how, tc.size, tc.args, code, out, errs)
+			}
+		}
+		// A name nobody has: the exec fails and the handler returns, which
+		// shows how much of the stack the whole call wrote (the kernel's
+		// signal frame and libc included).
+		for _, how := range []string{"sig", "thread"} {
+			_, errs, code := w.start(t, env, how, "16384", "execvp", "fps-nowhere")
+			if code != 111 || !strings.HasPrefix(errs, "stack used: ") {
+				t.Errorf("%s: %s, a failing exec: exit %d %q", lv.name, how, code, errs)
+			}
+			t.Logf("%s, %s: execvp of a name nobody has: %s", lv.name, how, strings.TrimSpace(errs))
+		}
+	}
+}
+
+// stackLimit bounds the stack the library's own code may use on any path
+// from an exported hook (or the constructor): the frames of the deepest
+// call chain added up, as gcc's -fstack-usage counts them (return address
+// included). What libc's functions take below that (stat, posix_spawn's
+// parent side) is not in it; TestSmallStacks runs the whole on a 16 KiB
+// sigaltstack, kernel signal frame included. DESIGN.md, exec 路径的栈.
+const stackLimit = 2048
+
+// ciNode is a function in gcc's -fcallgraph-info output.
+type ciNode struct {
+	title, name, file string
+	bytes             int
+	defined, dynamic  bool
+}
+
+var (
+	ciNodeRe = regexp.MustCompile(`^node: \{ title: "([^"]*)" label: "([^"]*)"`)
+	ciEdgeRe = regexp.MustCompile(`^edge: \{ sourcename: "([^"]*)" targetname: "([^"]*)"`)
+	ciSizeRe = regexp.MustCompile(`^(\d+) bytes \((static|dynamic[^)]*)\)$`)
+)
+
+// readCallGraph adds a .ci file (VCG) to nodes and edges.
+func readCallGraph(file string, nodes map[string]*ciNode, edges map[string][]string) error {
+	b, err := os.ReadFile(file)
+	if err != nil {
+		return err
+	}
+	for _, line := range strings.Split(string(b), "\n") {
+		if m := ciNodeRe.FindStringSubmatch(line); m != nil {
+			lines := strings.Split(m[2], `\n`)
+			n := &ciNode{title: m[1], name: lines[0]}
+			if len(lines) > 1 {
+				n.file = filepath.Base(strings.SplitN(lines[1], ":", 2)[0])
+			}
+			for _, l := range lines {
+				if s := ciSizeRe.FindStringSubmatch(l); s != nil {
+					n.defined = true
+					fmt.Sscan(s[1], &n.bytes)
+					// "dynamic,bounded": arguments pushed for a call
+					// (spawn_routed's eight); gcc's figure is the bound.
+					n.dynamic = s[2] == "dynamic"
+				}
+			}
+			if old, ok := nodes[n.title]; !ok || !old.defined {
+				nodes[n.title] = n
+			}
+		} else if m := ciEdgeRe.FindStringSubmatch(line); m != nil {
+			edges[m[1]] = append(edges[m[1]], m[2])
+		}
+	}
+	return nil
+}
+
+// TestStackBound: the library's code keeps under stackLimit bytes of stack
+// on every path, with no variable-length array or alloca (gcc cannot size
+// those). Indirect calls: route.c's go to the two callbacks preload.c puts
+// in the context (local_exists, host_lookup); preload.c's only to libc
+// through the real_* pointers (launch calls its two ways directly so that
+// this holds).
+func TestStackBound(t *testing.T) {
+	w := setup(t)
+	cc, err := exec.LookPath("cc")
+	if err != nil {
+		t.Skip("no cc")
+	}
+	src, gen, out := filepath.Join(w.dir, "src"), filepath.Join(w.dir, "gen"), t.TempDir()
+	nodes, edges := map[string]*ciNode{}, map[string][]string{}
+	for _, f := range []string{"preload.c", "route.c"} {
+		obj := filepath.Join(out, strings.TrimSuffix(f, ".c")+".o")
+		args := []string{"-std=c11", "-O2", "-fPIC", "-Wall", "-Wextra", "-Werror", "-fvisibility=hidden",
+			"-D_FORTIFY_SOURCE=2", "-I" + gen, "-I" + src, "-fstack-usage", "-fcallgraph-info=su",
+			"-c", "-o", obj, filepath.Join(src, f)}
+		if err := run(out, cc, args...); err != nil {
+			t.Fatal(err)
+		}
+		if err := readCallGraph(strings.TrimSuffix(obj, ".o")+".ci", nodes, edges); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// The targets of route.c's indirect calls, by name (gcc may have made
+	// clones: lookup_on_host.part.0).
+	var callbacks []string
+	for title, n := range nodes {
+		base := strings.SplitN(n.name, ".", 2)[0]
+		if n.defined && (base == "fps_path_has" || base == "lookup_on_host") {
+			callbacks = append(callbacks, title)
+		}
+	}
+	if len(callbacks) < 2 {
+		t.Fatalf("callbacks not found in the call graph: %v", callbacks)
+	}
+	const (
+		unvisited = iota
+		visiting
+		done
+	)
+	state, depth, next := map[string]int{}, map[string]int{}, map[string]string{}
+	var visit func(string) int
+	visit = func(title string) int {
+		n := nodes[title]
+		if n == nil || !n.defined {
+			return 0 // libc, or the indirect-call placeholder (resolved below)
+		}
+		switch state[title] {
+		case visiting:
+			t.Errorf("recursion through %s: its stack has no bound", title)
+			return 0
+		case done:
+			return depth[title]
+		}
+		state[title] = visiting
+		if n.dynamic {
+			t.Errorf("%s (%s) has a variable-size frame (a VLA or alloca)", n.name, n.file)
+		}
+		best, via := 0, ""
+		for _, to := range edges[title] {
+			targets := []string{to}
+			if to == "__indirect_call" {
+				targets = nil
+				if n.file == "route.c" {
+					targets = callbacks
+				}
+			}
+			for _, c := range targets {
+				if d := visit(c); d > best {
+					best, via = d, c
+				}
+			}
+		}
+		state[title], depth[title], next[title] = done, n.bytes+best, via
+		return n.bytes + best
+	}
+	worst, from := 0, ""
+	for title, n := range nodes {
+		if !n.defined {
+			continue
+		}
+		if d := visit(title); d > worst {
+			worst, from = d, title
+		}
+	}
+	var chain []string
+	for c := from; c != ""; c = next[c] {
+		chain = append(chain, fmt.Sprintf("%s %d", nodes[c].name, nodes[c].bytes))
+	}
+	t.Logf("deepest chain: %d bytes: %s", worst, strings.Join(chain, " -> "))
+	for _, hook := range []string{"execve", "execvp", "execl", "posix_spawnp", "socket"} {
+		t.Logf("from %s: %d bytes", hook, depth[hook])
+	}
+	if worst > stackLimit {
+		t.Errorf("the library's code may use %d bytes of stack, more than %d: %s", worst, stackLimit, strings.Join(chain, " -> "))
 	}
 }

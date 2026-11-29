@@ -18,6 +18,8 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
+#include <signal.h>
 #include <spawn.h>
 #include <stdarg.h>
 #include <stdlib.h>
@@ -34,6 +36,9 @@
 #include "route.h"
 
 #define EXPORT __attribute__((visibility("default")))
+/* Kept out of its callers: its frame is then on the stack only while it
+ * runs, not for the whole of the caller's (TestStackBound). */
+#define NOINLINE __attribute__((noinline))
 
 extern char **environ;
 
@@ -92,32 +97,157 @@ static int debug(void) {
 }
 
 /* stderr without stdio: fprintf takes the FILE lock, which another thread
- * may have held when this process forked. */
-static void say(const char *const parts[], size_t n) {
-    char buf[1024];
+ * may have held when this process forked. In pieces of a small buffer
+ * (the stack is small here, see "Memory" below). */
+static NOINLINE void say(const char *const parts[], size_t n) {
+    char buf[256];
     size_t pos = 0;
-    for (size_t i = 0; i < n; i++)
-        if (fps_append(buf, sizeof(buf) - 1, &pos, parts[i], strlen(parts[i])) < 0) break;
-    buf[pos++] = '\n';
+    for (size_t i = 0; i <= n; i++) {
+        const char *s = i < n ? parts[i] : "\n";
+        for (size_t len = strlen(s); len > 0;) {
+            if (pos == sizeof(buf)) {
+                if (write(2, buf, pos) < 0) return;
+                pos = 0;
+            }
+            size_t k = len < sizeof(buf) - pos ? len : sizeof(buf) - pos;
+            memcpy(buf + pos, s, k);
+            pos += k;
+            s += k;
+            len -= k;
+        }
+    }
     ssize_t w;
     for (size_t off = 0; off < pos; off += (size_t)w)
         if ((w = write(2, buf + off, pos - off)) <= 0) break;
 }
 
-/* Memory, fork and vfork: the exec hooks run in the child of a fork in a
- * multithreaded process (Chromium, node-pty, libuv) and in vfork children
- * (Python's subprocess, posix_spawn's own child), which share the parent's
- * memory and whose parent may hold locks or library state of other threads
- * (zypak's preload keeps sd-bus/sd-event state). So the exec path is
- * async-signal-safe: no malloc, no stdio, no getenv, no locks. Argument and
- * environment arrays are built on the stack up to STACK_BYTES, beyond that
- * in an anonymous mmap (a system call, no allocator state). */
-#define STACK_BYTES (64 * 1024)
+/* Memory, fork and vfork, and the stack.
+ *
+ * The exec hooks run in the child of a fork in a multithreaded process
+ * (Chromium, node-pty, libuv) and in vfork children (Python's subprocess),
+ * which share the parent's memory and whose parent may hold locks or library
+ * state of other threads (zypak's preload keeps sd-bus/sd-event state). So
+ * the exec path is async-signal-safe: no malloc, no stdio, no getenv, no
+ * locks.
+ *
+ * And it runs where the stack is small: execve is async-signal-safe, and a
+ * crash handler (Crashpad, Breakpad) calls it on a sigaltstack of
+ * SIGSTKSZ-16 KiB; a thread may have 32 KiB. So no hook keeps more than a
+ * few hundred bytes on the stack: the whole call chain stays under the
+ * bound internal/preloadtest's TestStackBound checks (DESIGN.md, exec 路径的栈).
+ * What is larger lives in anonymous memory (mmap: a system call, no
+ * allocator state):
+ *   - one scratch block per decision (struct scratch): the policy text,
+ *     the working directory, the cache's paths, route.c's path buffer;
+ *   - argument and environment arrays beyond SMALL_WORDS entries. */
+#define SMALL_WORDS 16
 
 static void *map_scratch(size_t bytes) {
     void *p = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     return p == MAP_FAILED ? NULL : p;
 }
+
+static void unmap(void *p, size_t bytes) {
+    int saved = errno;
+    munmap(p, bytes);
+    errno = saved;
+}
+
+/* The key of a policy file: it is read again only when this changes. */
+struct policy_key {
+    dev_t dev;
+    ino_t ino;
+    off_t size;
+    long long sec, nsec;
+};
+
+/* /.flatpak-info is read once per process (tmp_shared), up to this much. */
+#define INFO_MAX 16384
+
+struct scratch {
+    /* The policy file last read into this block, while key_valid: the
+     * process's arena keeps it across calls, so that an unchanged file is
+     * not read again. */
+    struct policy_key key;
+    int key_valid;
+    int level;
+    char policy[FPS_POLICY_MAX];
+    /* The policy file's path when the cache directory's is too long for
+     * the stack (POLICY_PATH_STACK). */
+    char policy_path[4096];
+    union {
+        char info[INFO_MAX]; /* tmp_shared, before the rest is filled in */
+        struct {
+            char cwd[4096];
+            char host[2048]; /* <cache>/d/<key>/host */
+            char none[2048];
+            char path[FPS_PATH_BUF]; /* route.c's ctx->buf */
+        } d;
+    } u;
+};
+
+/* Scratch blocks. Each process maps one block (the arena) the first time it
+ * needs one and keeps it; a decision claims it with a compare-and-swap of
+ * the owner's thread id, and gives it back before the exec or spawn it
+ * decided. A decision that finds it claimed (another thread, a signal
+ * handler that interrupted the owner, a vfork child sharing the memory)
+ * maps a block of its own and unmaps it afterwards (some 10 us). An owner
+ * that died holding it (a vfork child killed half-way) is replaced: its id
+ * no longer exists. After fork only the forking thread is left, which holds
+ * no claim (after_fork_child). */
+static struct scratch *arena;
+static pid_t arena_owner;
+
+struct claim {
+    struct scratch *s;
+    int own; /* s is a block of this call's, not the arena */
+};
+
+static pid_t thread_id(void) { return (pid_t)syscall(SYS_gettid); }
+
+static int claim_arena(struct scratch *a) {
+    pid_t me = thread_id(), free_ = 0;
+    if (__atomic_compare_exchange_n(&arena_owner, &free_, me, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+        return 1;
+    /* free_ now holds the owner: gone, or ourselves in a signal handler? */
+    if (free_ != me && kill(free_, 0) != 0 && errno == ESRCH &&
+        __atomic_compare_exchange_n(&arena_owner, &free_, me, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+        a->key_valid = 0; /* it may have been half-way through filling it */
+        return 1;
+    }
+    return 0;
+}
+
+/* Makes c->s a scratch block; -1 when no memory could be had. */
+static int claim(struct claim *c) {
+    if (c->s) return 0;
+    int saved = errno;
+    struct scratch *a = __atomic_load_n(&arena, __ATOMIC_ACQUIRE);
+    if (!a && (a = map_scratch(sizeof(*a)))) {
+        struct scratch *none = NULL;
+        if (!__atomic_compare_exchange_n(&arena, &none, a, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            unmap(a, sizeof(*a));
+            a = none;
+        }
+    }
+    if (a && claim_arena(a)) {
+        c->s = a;
+        c->own = 0;
+    } else if ((c->s = map_scratch(sizeof(*c->s)))) {
+        c->own = 1;
+    }
+    errno = saved;
+    return c->s ? 0 : -1;
+}
+
+static void release(struct claim *c) {
+    if (!c->s) return;
+    if (c->own) unmap(c->s, sizeof(*c->s));
+    else __atomic_store_n(&arena_owner, 0, __ATOMIC_RELEASE);
+    c->s = NULL;
+}
+
+static void after_fork_child(void) { __atomic_store_n(&arena_owner, 0, __ATOMIC_RELAXED); }
 
 static size_t count(char *const v[]) {
     size_t n = 0;
@@ -162,6 +292,7 @@ static char *const *build_env(char *const src[], const struct env_plan *p, char 
  * the freedesktop runtimes). An app's own handler is left alone. */
 __attribute__((constructor)) static void init(void) {
     resolve();
+    pthread_atfork(NULL, NULL, after_fork_child);
     if (!active()) return;
     setenv("BASH_FUNC_command_not_found_handle%%",
            "() { " FPS_HELPER " " FPS_MODE_SHELL " \"${0##*/}\" \"$@\"\n}", 0);
@@ -169,46 +300,59 @@ __attribute__((constructor)) static void init(void) {
 
 /* 1 when the app was granted the host's /tmp (`--filesystem=/tmp`).
  * `--filesystem=host` does not share /tmp. No stdio and no malloc: this
- * runs in vfork children (see the note at forward_exec). */
-static int tmp_shared(void) {
+ * runs in vfork children (see the note at forward_exec). Read into the
+ * scratch block once per process. */
+static int tmp_shared(struct scratch *s) {
     static int cached = -1;
-    if (cached >= 0) return cached;
-    cached = 0;
-    char buf[16384];
+    int v = __atomic_load_n(&cached, __ATOMIC_RELAXED);
+    if (v >= 0) return v;
+    v = 0;
+    char *buf = s->u.info;
     int fd = open("/.flatpak-info", O_RDONLY | O_CLOEXEC);
-    if (fd < 0) return cached;
+    if (fd < 0) goto done;
     ssize_t n, len = 0;
-    while (len < (ssize_t)sizeof(buf) - 1 &&
-           (n = read(fd, buf + len, sizeof(buf) - 1 - (size_t)len)) > 0)
+    while (len < INFO_MAX - 1 && (n = read(fd, buf + len, INFO_MAX - 1 - (size_t)len)) > 0)
         len += n;
     close(fd);
     buf[len] = '\0';
     char *ctx = strstr(buf, "\n[Context]\n");
-    if (!ctx) return cached;
+    if (!ctx) goto done;
     char *end = strstr(ctx + 1, "\n[");
     char *line = strstr(ctx, "\nfilesystems=");
-    if (!line || (end && line > end)) return cached;
+    if (!line || (end && line > end)) goto done;
     line += strlen("\nfilesystems=");
     char *eol = strchr(line, '\n');
     for (char *e = line; e && *e && (!eol || e < eol);) {
         size_t elen = strcspn(e, ";\n");
         if ((elen == 4 && strncmp(e, "/tmp", 4) == 0) ||
             (elen > 4 && strncmp(e, "/tmp:", 5) == 0))
-            cached = 1;
+            v = 1;
         e += elen;
         if (*e == ';') e++;
         else break;
     }
-    return cached;
+done:
+    __atomic_store_n(&cached, v, __ATOMIC_RELAXED);
+    return v;
 }
 
-/* Runs fn(argv', envp', data) for the flatpark-spawn command, with the
- * arguments and environment built without the allocator (see STACK_BYTES).
- * fwd_target != NULL: argv' is the forwarding command line
- * [flatpark-spawn, --x-exec, target, argv0, argv[1..]]; NULL: argv itself.
- * When the scratch memory cannot be had it fails with ENOMEM (a forward
- * then goes on locally). */
-typedef int (*launch_fn)(char *const argv[], char *const envp[], void *data);
+/* Starting the flatpark-spawn command, with the arguments and environment
+ * built without the allocator: argv itself, or for a forward
+ * (fwd_target != NULL) [flatpark-spawn, --x-exec, target, argv0,
+ * argv[1..]]. LAUNCH_EXEC replaces this process (returns only when that
+ * failed: the caller then goes on with the original exec); LAUNCH_SPAWN
+ * posix_spawns it (sa). When the memory for the arrays cannot be had it
+ * fails with ENOMEM. Direct calls, not callbacks: TestStackBound follows
+ * them. */
+enum launch_how { LAUNCH_EXEC, LAUNCH_SPAWN };
+
+struct spawn_args {
+    spawn_fn real;
+    const char *file;
+    pid_t *pid;
+    const posix_spawn_file_actions_t *fa;
+    const posix_spawnattr_t *attr;
+};
 
 static size_t fill_argv(char **out, const char *target, char *const argv[]) {
     size_t argc = count(argv);
@@ -222,54 +366,36 @@ static size_t fill_argv(char **out, const char *target, char *const argv[]) {
     return end + 1;
 }
 
-static int launch_in(void **mem, const char *fwd_target, char *const argv[], char *const src[],
-                     const struct env_plan *plan, launch_fn fn, void *data) {
-    char **av = (char **)mem;
-    size_t used = 0;
-    char *const *a = argv;
-    if (fwd_target) {
-        used = fill_argv(av, fwd_target, argv);
-        a = av;
-    }
-    return fn(a, build_env(src, plan, av + used), data);
+static int launch_with(enum launch_how how, char *const argv[], char *const envp[],
+                       const struct spawn_args *sa) {
+    if (how == LAUNCH_EXEC) return real_execve(FPS_HELPER, argv, envp);
+    return sa->real(sa->pid, sa->file, sa->fa, sa->attr, argv, envp);
 }
 
 static int launch(const char *fwd_target, char *const argv[], char *const envp[],
-                  launch_fn fn, void *data) {
+                  enum launch_how how, const struct spawn_args *sa) {
     char *const *src = envp ? envp : environ;
     struct env_plan plan;
     plan_env(src, &plan);
     size_t words = fwd_target ? count(argv) + 5 : 0;
     if (plan.gomax) words += plan.n + 3;
-    if (words == 0) return fn(argv, src, data);
-    size_t bytes = words * sizeof(void *);
-    if (bytes <= STACK_BYTES) {
-        void *mem[words];
-        return launch_in(mem, fwd_target, argv, src, &plan, fn, data);
-    }
-    void **mem = map_scratch(bytes);
-    if (!mem) {
+    if (words == 0) return launch_with(how, argv, src, sa);
+    char *small[SMALL_WORDS];
+    char **mem = small;
+    size_t bytes = words * sizeof(char *);
+    if (words > SMALL_WORDS && !(mem = map_scratch(bytes))) {
         errno = ENOMEM;
         return -1;
     }
-    int rc = launch_in(mem, fwd_target, argv, src, &plan, fn, data);
-    int saved = errno;
-    munmap(mem, bytes);
-    errno = saved;
+    size_t used = 0;
+    char *const *a = argv;
+    if (fwd_target) {
+        used = fill_argv(mem, fwd_target, argv);
+        a = mem;
+    }
+    int rc = launch_with(how, a, build_env(src, &plan, mem + used), sa);
+    if (mem != small) unmap(mem, bytes);
     return rc;
-}
-
-struct spawn_args {
-    spawn_fn real;
-    const char *file;
-    pid_t *pid;
-    const posix_spawn_file_actions_t *fa;
-    const posix_spawnattr_t *attr;
-};
-
-static int do_spawn(char *const argv[], char *const envp[], void *data) {
-    struct spawn_args *a = data;
-    return a->real(a->pid, a->file, a->fa, a->attr, argv, envp);
 }
 
 /* No file actions: posix_spawn_file_actions_addopen copies the path with
@@ -280,7 +406,7 @@ static int lookup_on_host(const struct fps_ctx *ctx, const char *name) {
     char *argv[] = {(char *)FPS_NAME, (char *)FPS_MODE_LOOKUP, (char *)name, NULL};
     pid_t pid;
     struct spawn_args a = {real_posix_spawn, FPS_HELPER, &pid, NULL, NULL};
-    if (launch(NULL, argv, environ, do_spawn, &a) != 0) return FPS_LOOKUP_ERROR;
+    if (launch(NULL, argv, environ, LAUNCH_SPAWN, &a) != 0) return FPS_LOOKUP_ERROR;
     int status;
     while (waitpid(pid, &status, 0) < 0)
         if (errno != EINTR) return FPS_LOOKUP_ERROR;
@@ -291,12 +417,6 @@ static int lookup_on_host(const struct fps_ctx *ctx, const char *name) {
     default: return FPS_LOOKUP_ERROR;
     }
 }
-
-struct ctx_bufs {
-    char host[4096];
-    char none[4096];
-    char cwd[4096];
-};
 
 /* getcwd as the system call: glibc's getcwd falls back to an opendir walk
  * (malloc) for long or unreachable paths. */
@@ -313,30 +433,32 @@ static int cache_dir(char *out, size_t cap, const char *cache, const char *key, 
     return 0;
 }
 
-static void make_ctx(struct fps_ctx *ctx, struct ctx_bufs *b, char *const envp[]) {
+static void make_ctx(struct fps_ctx *ctx, struct scratch *s, char *const envp[]) {
     memset(ctx, 0, sizeof(*ctx));
+    /* First: it may use the part of the block the rest goes into. */
+    ctx->tmp_shared = tmp_shared(s);
     ctx->path = env_get(envp, "PATH");
     ctx->local_list = env_get(envp, FPS_ENV("LOCAL"));
     ctx->shim_dir = env_get(envp, FPS_ENV("SHIMS"));
-    ctx->cwd = physical_cwd(b->cwd, sizeof(b->cwd));
+    ctx->cwd = physical_cwd(s->u.d.cwd, sizeof(s->u.d.cwd));
     /* The cache is per working directory: what the host has depends on it
      * (mise, direnv). */
     const char *cache = env_get(envp, FPS_ENV("CACHE"));
     if (cache && cache[0] == '/' && ctx->cwd) {
         char key[17];
         fps_cwd_key(ctx->cwd, key);
-        if (cache_dir(b->host, sizeof(b->host), cache, key, FPS_CACHE_HOST_DIR) == 0 &&
-            cache_dir(b->none, sizeof(b->none), cache, key, FPS_CACHE_NONE_DIR) == 0) {
-            ctx->cache_host = b->host;
-            ctx->cache_none = b->none;
+        if (cache_dir(s->u.d.host, sizeof(s->u.d.host), cache, key, FPS_CACHE_HOST_DIR) == 0 &&
+            cache_dir(s->u.d.none, sizeof(s->u.d.none), cache, key, FPS_CACHE_NONE_DIR) == 0) {
+            ctx->cache_host = s->u.d.host;
+            ctx->cache_none = s->u.d.none;
         }
     }
-    ctx->tmp_shared = tmp_shared();
     struct timespec ts;
     clock_gettime(CLOCK_REALTIME, &ts);
     ctx->now = (long long)ts.tv_sec;
     ctx->local_exists = fps_path_has;
     ctx->host_lookup = lookup_on_host;
+    ctx->buf = s->u.d.path;
 }
 
 /* ---- the policy file ----
@@ -344,41 +466,32 @@ static void make_ctx(struct fps_ctx *ctx, struct ctx_bufs *b, char *const envp[]
  * <cache>/policy (route.h) says the app's level and lists; the command
  * rewrites it (a new file, renamed over the old) after every answer of the
  * host agent. It is read again only when it changed: stat, and compare
- * device, inode, size and mtime with what was read last. What was read
- * last is kept in policy_cache, which every thread of the process (and a
- * vfork child, which shares the memory) may read and write at once, without
- * locks: a sequence counter, odd while one writer fills it in (a writer
- * claims it with a compare-and-swap; when that fails it just does not
- * publish). A reader copies the text out and keeps the copy only if the
- * counter was even and unchanged around it, else it reads the file itself.
- * A writer that dies half-way (a vfork child killed) leaves the counter
- * odd: every later call reads the file, which costs a few microseconds and
- * is otherwise the same. Only async-signal-safe calls: stat, open, read,
- * fstat, close, and the atomic builtins.
+ * device, inode, size and mtime with what was read last.
  *
- * The copy holds up to POLICY_CACHED bytes, which a policy of a level and a
- * few dozen names fits in; a longer one is read from the file at every
- * exec (the same text, a few system calls more). Not FPS_POLICY_MAX: 16 KiB
- * of .bss gives the library a page of its own that the dynamic loader maps
- * in every process it is loaded in (and unmaps at exit), which measured
- * 10-20 us more per exec inside the sandbox (seccomp-filtered system
- * calls); see TestNoBssOnlyPages. */
-#define POLICY_CACHED 1024
-
-struct policy_key {
-    dev_t dev;
-    ino_t ino;
-    off_t size;
-    long long sec, nsec;
-};
-
+ * Two copies of what was read last, both without locks:
+ *   - policy_cache, its key and level only, which every thread of the
+ *     process (and a vfork child, which shares the memory) may read and
+ *     write at once: a sequence counter, odd while one writer fills it in
+ *     (a writer claims it with a compare-and-swap; when that fails it just
+ *     does not publish). A reader keeps what it copied out only if the
+ *     counter was even and unchanged around it. A writer that dies half-way
+ *     (a vfork child killed) leaves the counter odd: every later call reads
+ *     the level from the file, which costs a few microseconds and is
+ *     otherwise the same. Below level listed (no shim) that is all a
+ *     decision needs, without a scratch block.
+ *   - the text, in the arena (struct scratch), which only its owner uses.
+ * Only async-signal-safe calls: stat, open, read, fstat, close, and the
+ * atomic builtins.
+ *
+ * Neither is FPS_POLICY_MAX bytes of .bss: that gives the library a page of
+ * its own that the dynamic loader maps in every process it is loaded in
+ * (and unmaps at exit), which measured 10-20 us more per exec inside the
+ * sandbox (seccomp-filtered system calls); see TestNoBssOnlyPages. */
 static struct {
     unsigned seq;
     int valid;
     struct policy_key key;
     int level;
-    size_t len;
-    char text[POLICY_CACHED];
 } policy_cache;
 
 static void policy_key_of(const struct stat *st, struct policy_key *k) {
@@ -395,105 +508,148 @@ static int policy_key_eq(const struct policy_key *a, const struct policy_key *b)
            a->nsec == b->nsec;
 }
 
-/* Reads the policy into buf (FPS_POLICY_MAX bytes); returns buf, or NULL
- * when there is none to read (no cache directory, no file yet, too large),
- * which is level explicit. */
-static const char *load_policy(char *const envp[], char *buf, int *level) {
-    *level = FPS_LEVEL_EXPLICIT;
-    const char *cache = env_get(envp, FPS_ENV("CACHE"));
-    if (!cache || cache[0] != '/') return NULL;
-    char path[4096];
-    size_t pos = 0;
-    if (fps_append(path, sizeof(path), &pos, cache, strlen(cache)) < 0 ||
-        fps_append(path, sizeof(path), &pos, "/" FPS_CACHE_POLICY, strlen("/" FPS_CACHE_POLICY)) < 0)
-        return NULL;
-    struct stat st;
-    if (stat(path, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size >= FPS_POLICY_MAX) return NULL;
-    struct policy_key k;
-    policy_key_of(&st, &k);
-
+static int cached_level(const struct policy_key *k, int *level) {
     unsigned s1 = __atomic_load_n(&policy_cache.seq, __ATOMIC_ACQUIRE);
-    if (!(s1 & 1) && policy_cache.valid && policy_key_eq(&policy_cache.key, &k)) {
-        size_t len = policy_cache.len;
-        int lvl = policy_cache.level;
-        if (len < POLICY_CACHED) {
-            memcpy(buf, policy_cache.text, len);
-            buf[len] = '\0';
-            __atomic_thread_fence(__ATOMIC_ACQUIRE);
-            if (__atomic_load_n(&policy_cache.seq, __ATOMIC_RELAXED) == s1) {
-                *level = lvl;
-                return buf;
-            }
-        }
-    }
+    if ((s1 & 1) || !policy_cache.valid || !policy_key_eq(&policy_cache.key, k)) return 0;
+    int l = policy_cache.level;
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    if (__atomic_load_n(&policy_cache.seq, __ATOMIC_RELAXED) != s1) return 0;
+    *level = l;
+    return 1;
+}
 
+static void publish_level(const struct policy_key *k, int level) {
+    unsigned s = __atomic_load_n(&policy_cache.seq, __ATOMIC_RELAXED);
+    if ((s & 1) ||
+        !__atomic_compare_exchange_n(&policy_cache.seq, &s, s + 1, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+        return;
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    policy_cache.key = *k;
+    policy_cache.level = level;
+    policy_cache.valid = 1;
+    __atomic_store_n(&policy_cache.seq, s + 2, __ATOMIC_RELEASE);
+}
+
+/* Reads the file into the block's policy (FPS_POLICY_MAX bytes); 0 when it
+ * holds the file of key *k afterwards (k is updated to what was read: the
+ * file may have been replaced since stat). */
+static NOINLINE int read_policy(const char *path, struct scratch *s, struct policy_key *k) {
+    s->key_valid = 0;
     int fd = open(path, O_RDONLY | O_CLOEXEC);
-    if (fd < 0) return NULL;
+    if (fd < 0) return -1;
     ssize_t n;
     size_t len = 0;
     while (len < FPS_POLICY_MAX - 1 &&
-           ((n = read(fd, buf + len, FPS_POLICY_MAX - 1 - len)) > 0 || (n < 0 && errno == EINTR)))
+           ((n = read(fd, s->policy + len, FPS_POLICY_MAX - 1 - len)) > 0 || (n < 0 && errno == EINTR)))
         if (n > 0) len += (size_t)n;
-    /* The key of what was read: the file may have been replaced since stat. */
+    struct stat st;
     int ok = fstat(fd, &st) == 0 && st.st_size < FPS_POLICY_MAX && (size_t)st.st_size == len;
     close(fd);
-    if (!ok) return NULL;
-    buf[len] = '\0';
-    policy_key_of(&st, &k);
-    *level = fps_policy_level(buf);
-
-    unsigned s = __atomic_load_n(&policy_cache.seq, __ATOMIC_RELAXED);
-    if (len < POLICY_CACHED && !(s & 1) &&
-        __atomic_compare_exchange_n(&policy_cache.seq, &s, s + 1, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
-        __atomic_thread_fence(__ATOMIC_RELEASE);
-        policy_cache.key = k;
-        policy_cache.level = *level;
-        policy_cache.len = len;
-        memcpy(policy_cache.text, buf, len + 1);
-        policy_cache.valid = 1;
-        __atomic_store_n(&policy_cache.seq, s + 2, __ATOMIC_RELEASE);
-    }
-    return buf;
+    if (!ok) return -1;
+    s->policy[len] = '\0';
+    policy_key_of(&st, k);
+    s->key = *k;
+    s->level = fps_policy_level(s->policy);
+    s->key_valid = 1;
+    return 0;
 }
 
-/* FPS_HOST and the target, or FPS_LOCAL. */
+/* What a decision needs of the policy (NEED_*): the level alone, or the
+ * text too where it routes (listed and up), or also where a shim is
+ * routed (below listed, but not at off). */
+enum { NEED_LEVEL, NEED_ROUTED, NEED_SHIM };
+
+static int wants_text(int level, int need) {
+    return need != NEED_LEVEL && (level >= FPS_LEVEL_LISTED || (need == NEED_SHIM && level > FPS_LEVEL_OFF));
+}
+
+/* The policy file's path fits here for any real cache directory
+ * ($XDG_RUNTIME_DIR/app/$FLATPAK_ID/flatpark-spawn); a longer one is
+ * built in the scratch block. */
+#define POLICY_PATH_STACK 256
+
+struct policy {
+    int level;
+    const char *text; /* NULL: not read (not needed), or there is none */
+};
+
+/* Fills *p: level explicit when there is no policy to read (no cache
+ * directory, no file yet, too large, unreadable). The text, when needed,
+ * is in c's block (claimed here). -1 when a scratch block was needed and
+ * could not be had: the caller routes nothing. */
+static NOINLINE int load_policy(char *const envp[], int need, struct claim *c,
+                                char small[POLICY_PATH_STACK], struct policy *p) {
+    p->level = FPS_LEVEL_EXPLICIT;
+    p->text = NULL;
+    const char *cache = env_get(envp, FPS_ENV("CACHE"));
+    if (!cache || cache[0] != '/') return 0;
+    size_t clen = strlen(cache), tail = strlen("/" FPS_CACHE_POLICY);
+    char *path = small;
+    size_t cap = POLICY_PATH_STACK, pos = 0;
+    if (clen + tail >= cap) {
+        if (claim(c) != 0) return -1;
+        path = c->s->policy_path;
+        cap = sizeof(c->s->policy_path);
+    }
+    if (fps_append(path, cap, &pos, cache, clen) < 0 ||
+        fps_append(path, cap, &pos, "/" FPS_CACHE_POLICY, tail) < 0)
+        return 0;
+    struct stat st;
+    if (stat(path, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size >= FPS_POLICY_MAX) return 0;
+    struct policy_key k;
+    policy_key_of(&st, &k);
+    int level;
+    int known = cached_level(&k, &level);
+    if (known && !wants_text(level, need)) {
+        p->level = level;
+        return 0;
+    }
+    if (claim(c) != 0) return -1;
+    struct scratch *s = c->s;
+    if (!(s->key_valid && policy_key_eq(&s->key, &k)) && read_policy(path, s, &k) != 0) return 0;
+    if (!known) publish_level(&k, s->level);
+    p->level = s->level;
+    if (wants_text(s->level, need)) p->text = s->policy;
+    return 0;
+}
+
+/* FPS_HOST and the target, or FPS_LOCAL. The target points into file or
+ * argv, never into the scratch block, which goes back before the exec. */
 static enum fps_route decide(const char *file, char *const argv[], char *const envp[],
                              int path_search, const char **target) {
     *target = NULL;
     if (!active_in(envp)) return FPS_LOCAL;
-    char policy[FPS_POLICY_MAX];
-    int level;
-    const char *pol = load_policy(envp, policy, &level);
     struct fps_ctx ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.shim_dir = env_get(envp, FPS_ENV("SHIMS"));
+    int shim = fps_in_shim_dir(&ctx, file);
+    struct claim c = {NULL, 0};
+    char path[POLICY_PATH_STACK];
+    struct policy p;
+    enum fps_route r = FPS_LOCAL;
+    if (load_policy(envp, shim ? NEED_SHIM : NEED_ROUTED, &c, path, &p) != 0) goto out;
     /* Below listed only a shim is routed (fps_route_exec): spare the rest. */
-    if (level < FPS_LEVEL_LISTED) {
-        memset(&ctx, 0, sizeof(ctx));
-        ctx.shim_dir = env_get(envp, FPS_ENV("SHIMS"));
-        if (level == FPS_LEVEL_OFF || !fps_in_shim_dir(&ctx, file)) return FPS_LOCAL;
-    }
-    struct ctx_bufs bufs;
-    make_ctx(&ctx, &bufs, envp);
-    ctx.level = level;
-    ctx.policy = pol;
-    enum fps_route r = fps_route_exec(&ctx, file, argv, path_search, target);
+    if (p.level == FPS_LEVEL_OFF || (p.level < FPS_LEVEL_LISTED && !shim)) goto out;
+    if (claim(&c) != 0) goto out;
+    make_ctx(&ctx, c.s, envp);
+    ctx.level = p.level;
+    ctx.policy = p.text;
+    r = fps_route_exec(&ctx, file, argv, path_search, target);
     if (debug()) {
         const char *parts[] = {FPS_NAME ": ", file ? file : "(null)",
                                r == FPS_HOST ? " -> host" : " -> sandbox"};
         say(parts, 3);
     }
+out:
+    release(&c);
     return r;
-}
-
-static int do_helper_execve(char *const argv[], char *const envp[], void *data) {
-    (void)data;
-    return real_execve(FPS_HELPER, argv, envp);
 }
 
 /* Returns only when the command could not be started; the caller then
  * goes on with the original exec. */
 static void forward_exec(const char *target, char *const argv[], char *const envp[]) {
     int saved = errno;
-    launch(target, argv, envp, do_helper_execve, NULL);
+    launch(target, argv, envp, LAUNCH_EXEC, NULL);
     errno = saved;
 }
 
@@ -526,6 +682,7 @@ EXPORT int execvpe(const char *file, char *const argv[], char *const envp[]) {
  * put in an array on the stack (or an mmap): execl and execle are
  * async-signal-safe in POSIX, so they may not allocate either. */
 enum { VIA_EXECVE, VIA_EXECVP };
+#define SMALL_ARGS 16
 
 static int exec_va(int via, int with_envp, const char *file, const char *arg0, va_list ap) {
     size_t n = 0;
@@ -536,9 +693,8 @@ static int exec_va(int via, int with_envp, const char *file, const char *arg0, v
         va_end(c);
     }
     size_t bytes = (n + 1) * sizeof(char *);
-    int small = bytes <= STACK_BYTES;
-    char *stackv[small ? n + 1 : 1];
-    char **argv = small ? stackv : map_scratch(bytes);
+    char *small[SMALL_ARGS];
+    char **argv = n < SMALL_ARGS ? small : map_scratch(bytes);
     if (!argv) { errno = ENOMEM; return -1; }
     if (arg0) {
         argv[0] = (char *)arg0;
@@ -548,9 +704,7 @@ static int exec_va(int via, int with_envp, const char *file, const char *arg0, v
     argv[n] = NULL;
     char *const *envp = with_envp ? va_arg(ap, char *const *) : environ;
     int r = via == VIA_EXECVP ? execvp(file, argv) : execve(file, argv, envp);
-    int saved = errno;
-    if (!small) munmap(argv, bytes);
-    errno = saved;
+    if (argv != small) unmap(argv, bytes);
     return r;
 }
 
@@ -585,7 +739,7 @@ static int spawn_routed(spawn_fn real, int path_search, pid_t *pid, const char *
     const char *target;
     if (decide(file, argv, envp, path_search, &target) == FPS_HOST) {
         struct spawn_args h = {real_posix_spawn, FPS_HELPER, pid, fa, attr};
-        if (launch(target, argv, envp, do_spawn, &h) == 0) return 0;
+        if (launch(target, argv, envp, LAUNCH_SPAWN, &h) == 0) return 0;
     }
     return real(pid, file, fa, attr, argv, envp);
 }
@@ -676,10 +830,12 @@ static int delegate_socket(int domain, int type, int protocol, int *fds, size_t 
 
 /* Sockets are delegated where execs are routed: from level listed up. */
 static int delegates_sockets(void) {
-    char policy[FPS_POLICY_MAX];
-    int level;
-    load_policy(NULL, policy, &level);
-    return level >= FPS_LEVEL_LISTED;
+    struct claim c = {NULL, 0};
+    char path[POLICY_PATH_STACK];
+    struct policy p;
+    int yes = load_policy(NULL, NEED_LEVEL, &c, path, &p) == 0 && p.level >= FPS_LEVEL_LISTED;
+    release(&c);
+    return yes;
 }
 
 EXPORT int socket(int domain, int type, int protocol) {
