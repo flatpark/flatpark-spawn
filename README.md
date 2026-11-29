@@ -137,11 +137,15 @@ ln -s ~/.local/share/flatpak/runtime/org.flatpark.Spawn/x86_64/1/active/files/bi
 flatpark-spawn set com.visualstudio.code level=listed forward+=git forward+=gh
 flatpark-spawn set com.visualstudio.code shims-=nvim local+=python3
 flatpark-spawn set com.visualstudio.code level=default   # follow default: again
+flatpark-spawn set com.visualstudio.code --reset          # remove its entry altogether
 flatpark-spawn set --default level=explicit
+flatpark-spawn set --default level=unset                  # remove default: (fallback)
 flatpark-spawn check com.visualstudio.code
 ```
 
-- `level=LEVEL`; `level=default` removes the app's own level.
+- `level=LEVEL`; `level=default` removes the app's own level;
+  `--reset` removes the app's whole entry (`apps.<id>`), and
+  `set --default level=unset` removes `default:` itself.
   `forward+=NAME` / `forward-=NAME` (per app only), `local+=` / `local-=`,
   `shims+=` / `shims-=`; one name per argument, as many arguments as you
   like, applied together or not at all.
@@ -157,7 +161,11 @@ flatpark-spawn check com.visualstudio.code
 - Setting an app's level also sets its permission, with
   `flatpak override --user`: `off` removes
   `--talk-name=org.freedesktop.Flatpak`, any other level grants it (if the
-  app does not have it already). Lists alone do not touch permissions.
+  app does not have it already). Lists alone do not touch permissions,
+  and neither does `--reset` (nor a `level=default` that leaves nothing of
+  the app's entry): the app then follows `default:` with the permission
+  you gave it, and `set` says so, warning when that is `off` with the
+  permission still there.
   `set --default` changes no permission; it lists the installed apps whose
   permission no longer matches their level.
 - It prints what changed and when the app follows: a wider setting at its

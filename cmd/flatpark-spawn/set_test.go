@@ -294,6 +294,7 @@ func TestSetErrors(t *testing.T) {
 		{"set"}, {"set", "com.example.App"}, {"set", "nope", "level=full"}, {"set", "com.example.App", "level=max"},
 		{"set", "com.example.App", "level+=full"}, {"set", "com.example.App", "forward=git"}, {"set", "com.example.App", "path+=x"},
 		{"set", "--default", "level=default"}, {"set", "--default", "forward+=git"}, {"set", "com.example.App", "shims+=-x"},
+		{"set", "--default", "--reset"}, {"set", "com.example.App", "level=unset"}, {"set", "com.example.App", "--rest"},
 	} {
 		if _, errs, code := w.run(t, args...); code != 2 || !strings.Contains(errs, "flatpark-spawn: set: ") {
 			t.Errorf("%v: %d %s", args, code, errs)
@@ -347,8 +348,13 @@ func TestParseSet(t *testing.T) {
 	if err != nil || app != "com.example.App" || !reflect.DeepEqual(ops, want) {
 		t.Fatalf("%q %v %v", app, ops, err)
 	}
-	app, ops, err = parseSet([]string{"--default", "level=off", "shims+=a=b"})
-	if err != nil || app != "" || !reflect.DeepEqual(ops, []spawnconf.Op{spawnconf.SetLevel("", spawnconf.Off), spawnconf.Add("", "shims", "a=b")}) {
+	app, ops, err = parseSet([]string{"--default", "level=off", "shims+=a=b", "level=unset"})
+	if err != nil || app != "" || !reflect.DeepEqual(ops, []spawnconf.Op{spawnconf.SetLevel("", spawnconf.Off),
+		spawnconf.Add("", "shims", "a=b"), spawnconf.ClearLevel("")}) {
+		t.Fatalf("%q %v %v", app, ops, err)
+	}
+	app, ops, err = parseSet([]string{"com.example.App", "--reset", "level=full"})
+	if err != nil || !reflect.DeepEqual(ops, []spawnconf.Op{spawnconf.DeleteApp(app), spawnconf.SetLevel(app, spawnconf.Full)}) {
 		t.Fatalf("%q %v %v", app, ops, err)
 	}
 }
@@ -422,5 +428,55 @@ status: ~/../state/flatpark-spawn/status/com.example.Editor.json: none yet (the 
 	// `check` alone keeps 0.2's behaviour; a non-id is a host command.
 	if out, _, _ := w.run(t, "check"); !strings.Contains(out, "use_login_shell_path") {
 		t.Errorf("check:\n%s", out)
+	}
+}
+
+func TestSetReset(t *testing.T) {
+	w := newFakeWorld(t)
+	w.write(t, w.config, userConfig)
+	w.write(t, filepath.Join(w.root, "perms", "com.example.Editor"), permsTalk)
+
+	// --reset removes apps.<id>; the permission stays, said so.
+	out, errs, code := w.run(t, "set", "com.example.Editor", "--reset")
+	if code != 0 {
+		t.Fatalf("%d\n%s%s", code, out, errs)
+	}
+	want := strings.Replace(userConfig, "  com.example.Editor:\n    level: listed\n    forward: [git]\n", "", 1)
+	if got := read(t, w.config); got != want {
+		t.Fatalf("config:\n%s", got)
+	}
+	for _, s := range []string{"apps.com.example.Editor: removed\n",
+		"permission: left as it is (has --talk-name=org.freedesktop.Flatpak); com.example.Editor now follows default: fallback\n"} {
+		if !strings.Contains(out, s) {
+			t.Errorf("missing %q in\n%s", s, out)
+		}
+	}
+	if l := w.log(t); strings.Contains(l, "override") {
+		t.Errorf("--reset changed the permission: %s", l)
+	}
+	// Again: nothing to change, nothing said about permissions.
+	if out, _, code := w.run(t, "set", "com.example.Editor", "--reset"); code != 0 || !strings.Contains(out, "nothing to change") ||
+		strings.Contains(out, "permission") {
+		t.Errorf("%d %s", code, out)
+	}
+
+	// --default level=unset removes default: (its line, comment and all).
+	out, _, code = w.run(t, "set", "--default", "level=unset")
+	if code != 0 || !strings.Contains(out, "default: removed (fallback → fallback, the built-in default)") {
+		t.Fatalf("%d %s", code, out)
+	}
+	if got := read(t, w.config); got != strings.Replace(want, "default: fallback   # 0.3's default\n", "", 1) {
+		t.Fatalf("config:\n%s", got)
+	}
+
+	// Reset into default: off while the app has the permission: a warning.
+	w.write(t, w.config, "default: off\napps:\n  com.example.Editor: {level: listed}\n")
+	out, _, _ = w.run(t, "set", "com.example.Editor", "--reset")
+	if !strings.Contains(out, "now follows default: off\n! com.example.Editor is at level off but can still reach the host itself; "+
+		"flatpark-spawn set com.example.Editor level=off removes the permission\n") {
+		t.Errorf("%s", out)
+	}
+	if l := w.log(t); strings.Contains(l, "override") {
+		t.Errorf("--reset changed the permission: %s", l)
 	}
 }

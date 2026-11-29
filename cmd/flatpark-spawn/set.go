@@ -32,7 +32,7 @@ func sandboxed() bool {
 	return err == nil
 }
 
-var setUsage = strings.ReplaceAll(`Usage: NAME set APP-ID KEY=VALUE...
+var setUsage = strings.ReplaceAll(`Usage: NAME set APP-ID KEY=VALUE... | --reset
        NAME set --default KEY=VALUE...
 
 Change the host's config.yaml for one app, or for every app (--default),
@@ -40,6 +40,9 @@ keeping the file's comments and layout. Run it on the host.
 
   level=LEVEL     off, explicit, listed, fallback or full
   level=default   (an app) no level of its own: follow default: again
+  level=unset     (--default) remove default: itself (level fallback)
+  --reset         (an app) remove apps.APP-ID: the app follows the global
+                  settings, with no lists of its own
   forward+=NAME   (an app) always run NAME on the host; forward-=NAME
                   NAME may also be an absolute host path or ~/...
   local+=NAME     always keep NAME in the sandbox; local-=NAME
@@ -50,13 +53,16 @@ inherits writes -NAME in its own list, adding it back removes the -NAME.
 
 Setting an app's level sets its permission too: level off removes
 --talk-name=org.freedesktop.Flatpak, any other level grants it, with
-"flatpak override --user". --default changes no permission; it lists the
-apps whose permission no longer matches their level.
+"flatpak override --user". --reset, and level=default when nothing is
+left of the app's entry, keep the permission as it is. --default changes
+no permission; it lists the apps whose permission no longer matches their
+level.
 
 Examples:
   NAME set com.visualstudio.code level=listed forward+=git forward+=gh
   NAME set com.visualstudio.code shims-=nvim local+=python3
   NAME set com.visualstudio.code level=default
+  NAME set com.visualstudio.code --reset
   NAME set --default level=explicit
 `, "NAME", names.Name)
 
@@ -74,6 +80,13 @@ func parseSet(args []string) (string, []spawnconf.Op, error) {
 	}
 	var ops []spawnconf.Op
 	for _, a := range args[1:] {
+		if a == "--reset" {
+			if app == "" {
+				return "", nil, errors.New("--reset is for an app (it removes apps.APP-ID)")
+			}
+			ops = append(ops, spawnconf.DeleteApp(app))
+			continue
+		}
 		i := strings.IndexByte(a, '=')
 		if i <= 0 {
 			return "", nil, fmt.Errorf("%q: expected KEY=VALUE, KEY+=VALUE or KEY-=VALUE", a)
@@ -87,16 +100,18 @@ func parseSet(args []string) (string, []spawnconf.Op, error) {
 			if op != "=" {
 				return "", nil, fmt.Errorf("%q: level takes level=LEVEL", a)
 			}
-			if val == "default" {
-				if app == "" {
-					return "", nil, fmt.Errorf("%q: level=default is for an app; give --default a level", a)
-				}
+			switch {
+			case val == "default" && app == "":
+				return "", nil, fmt.Errorf("%q: level=default is for an app; give --default a level, or level=unset", a)
+			case val == "unset" && app != "":
+				return "", nil, fmt.Errorf("%q: level=unset is for --default; an app takes level=default", a)
+			case val == "default" || val == "unset":
 				ops = append(ops, spawnconf.ClearLevel(app))
 				continue
 			}
 			l, ok := spawnconf.ParseLevel(val)
 			if !ok {
-				return "", nil, fmt.Errorf("%q: unknown level (off, explicit, listed, fallback, full; default for an app)", a)
+				return "", nil, fmt.Errorf("%q: unknown level (off, explicit, listed, fallback, full; default for an app, unset for --default)", a)
 			}
 			ops = append(ops, spawnconf.SetLevel(app, l))
 		case spawnconf.KeyForward, spawnconf.KeyLocal, spawnconf.KeyShims:
@@ -195,11 +210,15 @@ func runSet(args []string, stdout, stderr io.Writer) int {
 
 // syncPermission makes the app's talk-name follow a level set by this run:
 // off takes it away, a level of the app's own (not off) grants it. Only
-// a level=... does that; a list alone does not touch permissions.
+// a level=... or --reset does that; a list alone does not touch
+// permissions. When the app is left without apps.<id> (--reset, or
+// level=default with nothing else in it) it follows default:, and its
+// permission stays as the user gave it: said so, with a warning when the
+// two no longer match.
 func syncPermission(app string, res spawnconf.Result, ops []spawnconf.Op, stdout, stderr io.Writer) int {
 	levelSet := false
 	for _, o := range ops {
-		levelSet = levelSet || o.Kind == spawnconf.OpSetLevel || o.Kind == spawnconf.OpClearLevel
+		levelSet = levelSet || o.Kind == spawnconf.OpSetLevel || o.Kind == spawnconf.OpClearLevel || o.Kind == spawnconf.OpDeleteApp
 	}
 	eff := spawnconf.Resolve(res.After, app)
 	has, known := hasTalkName(app)
@@ -211,13 +230,20 @@ func syncPermission(app string, res spawnconf.Result, ops []spawnconf.Op, stdout
 				app, talkName, names.Name, app, eff.Level)
 		}
 		return 0
-	case eff.Level == spawnconf.Off:
+	case eff.Configured && eff.Level == spawnconf.Off:
 		want = false
 	case eff.Configured:
 		want = true
-	default:
-		// No apps.<id> left: the app follows default:, and its permission
-		// is whatever the user gave it.
+	default: // no apps.<id> left, also when default: is off
+		perm := "unknown: flatpak info " + app + " failed"
+		if known {
+			perm = permText(has)
+		}
+		fmt.Fprintf(stdout, "permission: left as it is (%s); %s now follows default: %s\n", perm, app, eff.Level)
+		if known && mismatch(eff, has) {
+			fmt.Fprintf(stdout, "! %s is at level off but can still reach the host itself; %s set %s level=off removes the permission\n",
+				app, names.Name, app)
+		}
 		return 0
 	}
 	if known && has == want {
