@@ -13,17 +13,25 @@
  * NEW over $FLATPARK_SPAWN_CACHE/policy and posix_spawnp it once more: the
  * library must notice the new policy within the same process.
  *
- * Small stacks, each of SIZE bytes with an inaccessible page below it (a
- * frame larger than the stack faults instead of writing over memory):
+ * Small stacks, each of SIZE bytes with inaccessible memory directly below
+ * it (a frame larger than the stack faults instead of writing over memory):
  *   launch sig SIZE MODE PROG [ARGS...]      MODE's exec in a SIGUSR1
  *                                            handler on a sigaltstack
  *   launch sigfork SIZE MODE PROG [ARGS...]  the handler forks, the child
  *                                            (still on that stack) execs
  *   launch thread SIZE MODE PROG [ARGS...]   in a thread with that stack
+ * Below a sigaltstack, and below a thread's where SIZE is at least the
+ * system's smallest thread stack, that is one page. Where the smallest is
+ * larger (aarch64: PTHREAD_STACK_MIN is 128 KiB), the thread is given that
+ * minimum and all of it below the top SIZE bytes is inaccessible: what the
+ * thread can use is still SIZE (glibc keeps its thread descriptor and the
+ * static TLS at the top of a stack it is given, as on any size).
  * MODE: execve, execve0 (execve(PROG, [ARGS...]): ARGS[0] is argv[0]),
  * execvp, execl, spawnp (posix_spawnp and waitpid). When the
  * exec fails (or after spawnp) it prints "stack used: N of SIZE" to
- * stderr: the bytes the call wrote, by the pattern painted beforehand. */
+ * stderr: the bytes the call wrote, by the pattern painted beforehand,
+ * and for a thread how large a stack pthread was given. Exits 2, with the
+ * reason on stderr, when it could not set the stack up. */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <pthread.h>
@@ -84,27 +92,50 @@ static void *small_thread(void *arg) {
     return NULL;
 }
 
-/* SIZE bytes of stack, painted, above a PROT_NONE page. */
-static unsigned char *guarded(size_t size) {
-    size_t page = (size_t)sysconf(_SC_PAGESIZE);
-    unsigned char *m = mmap(NULL, size + page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (m == MAP_FAILED || mprotect(m, page, PROT_NONE) != 0) return NULL;
-    memset(m + page, 0xa5, size);
-    return m + page;
+/* SIZE bytes of stack, painted, with BELOW bytes (whole pages) of
+ * PROT_NONE directly under them. Returns the start of the whole. */
+static unsigned char *guarded(size_t size, size_t below) {
+    unsigned char *m = mmap(NULL, below + size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (m == MAP_FAILED) return NULL;
+    if (mprotect(m, below, PROT_NONE) != 0) {
+        munmap(m, below + size);
+        return NULL;
+    }
+    memset(m + below, 0xa5, size);
+    return m;
+}
+
+/* The smallest stack pthread_attr_setstack takes here. */
+static size_t thread_stack_min(void) {
+    long m = sysconf(_SC_THREAD_STACK_MIN);
+    return m > 0 ? (size_t)m : 0;
 }
 
 static int small_stacks(const char *how, char **argv) {
     small_size = (size_t)atol(argv[0]);
     small_mode = argv[1];
     small_child = argv + 2;
-    if (!small_size || !small_child[0] || !(small_stack = guarded(small_size))) return 2;
-    if (!strcmp(how, "thread")) {
+    if (!small_size || !small_child[0]) return 2;
+    int thread = !strcmp(how, "thread");
+    size_t page = (size_t)sysconf(_SC_PAGESIZE), below = page, min = thread ? thread_stack_min() : 0;
+    if (small_size + below < min) below = (min - small_size + page - 1) / page * page;
+    unsigned char *base = guarded(small_size, below);
+    if (!base) {
+        fprintf(stderr, "%s: %zu bytes above %zu: %s\n", how, small_size, below, strerror(errno));
+        return 2;
+    }
+    small_stack = base + below;
+    if (thread) {
         pthread_attr_t a;
         pthread_t t;
-        pthread_attr_init(&a);
-        if (pthread_attr_setstack(&a, small_stack, small_size) != 0 ||
-            pthread_create(&t, &a, small_thread, NULL) != 0)
+        int rc = pthread_attr_init(&a);
+        if (rc == 0) rc = pthread_attr_setstack(&a, base, below + small_size);
+        if (rc == 0) rc = pthread_create(&t, &a, small_thread, NULL);
+        if (rc != 0) {
+            fprintf(stderr, "thread: a stack of %zu (%zu usable, the smallest is %zu): %s\n",
+                    below + small_size, small_size, min, strerror(rc));
             return 2;
+        }
         pthread_join(t, NULL);
     } else {
         stack_t ss = {.ss_sp = small_stack, .ss_size = small_size, .ss_flags = 0};
@@ -112,12 +143,17 @@ static int small_stacks(const char *how, char **argv) {
         memset(&sa, 0, sizeof(sa));
         sa.sa_handler = !strcmp(how, "sigfork") ? on_usr1_fork : on_usr1;
         sa.sa_flags = SA_ONSTACK;
-        if (sigaltstack(&ss, NULL) != 0 || sigaction(SIGUSR1, &sa, NULL) != 0) return 2;
+        if (sigaltstack(&ss, NULL) != 0 || sigaction(SIGUSR1, &sa, NULL) != 0) {
+            fprintf(stderr, "%s: sigaltstack of %zu: %s\n", how, small_size, strerror(errno));
+            return 2;
+        }
         raise(SIGUSR1);
     }
     size_t untouched = 0;
     while (untouched < small_size && small_stack[untouched] == 0xa5) untouched++;
-    fprintf(stderr, "stack used: %zu of %zu\n", small_size - untouched, small_size);
+    fprintf(stderr, "stack used: %zu of %zu", small_size - untouched, small_size);
+    if (thread) fprintf(stderr, " (pthread's stack %zu, the lowest %zu inaccessible)", below + small_size, below);
+    fprintf(stderr, "\n");
     return small_status;
 }
 

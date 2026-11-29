@@ -491,9 +491,12 @@ var smallStackCases = []struct {
 
 // TestSmallStacks: an exec in a signal handler on a small sigaltstack (a
 // crash handler: Crashpad, Breakpad), from a fork of that handler, and in
-// a thread with a small stack, each with an inaccessible page below the
-// stack, at every level. Before 0.3.1 every enabled hook took some 45 KiB
-// of stack first and died with SIGSEGV here (REVIEW-0.3, critical 1).
+// a thread with a small stack, each with inaccessible memory right below
+// the stack, at every level. Before 0.3.1 every enabled hook took some 45
+// KiB of stack first and died with SIGSEGV here (REVIEW-0.3, critical 1).
+// Where pthread takes no stack that small (aarch64: PTHREAD_STACK_MIN is
+// 128 KiB), the thread's stack is that minimum with all but its top SIZE
+// bytes inaccessible (launch.c), so the exec still has SIZE bytes.
 func TestSmallStacks(t *testing.T) {
 	w := setup(t)
 	for _, lv := range levelPolicies {
