@@ -760,6 +760,17 @@ static NOINLINE int refresh_policy(const struct policy *p) {
     return 1;
 }
 
+/* load_policy for decide, and the refresh when it is due. A frame of its
+ * own: the policy file's path is off the stack again before the route is
+ * made (TestStackBound), and p->path with it. */
+static NOINLINE int policy_for_exec(char *const envp[], int need, struct claim *c, struct policy *p) {
+    char path[POLICY_PATH_STACK];
+    if (load_policy(envp, need, c, path, p) != 0) return -1;
+    if (refresh_due(p) && refresh_policy(p) && load_policy(envp, need, c, path, p) != 0) return -1;
+    p->path = NULL;
+    return 0;
+}
+
 /* FPS_HOST and the target, or FPS_LOCAL. The target points into file or
  * argv, never into the scratch block, which goes back before the exec. */
 static enum fps_route decide(const char *file, char *const argv[], char *const envp[],
@@ -771,12 +782,9 @@ static enum fps_route decide(const char *file, char *const argv[], char *const e
     ctx.shim_dir = env_get(envp, FPS_ENV("SHIMS"));
     int shim = fps_in_shim_dir(&ctx, file);
     struct claim c = {NULL, 0};
-    char path[POLICY_PATH_STACK];
     struct policy p;
     enum fps_route r = FPS_LOCAL;
-    int need = shim ? NEED_SHIM : NEED_ROUTED;
-    if (load_policy(envp, need, &c, path, &p) != 0) goto out;
-    if (refresh_due(&p) && refresh_policy(&p) && load_policy(envp, need, &c, path, &p) != 0) goto out;
+    if (policy_for_exec(envp, shim ? NEED_SHIM : NEED_ROUTED, &c, &p) != 0) goto out;
     /* Below listed only a shim is routed (fps_route_exec): spare the rest. */
     if (p.level == FPS_LEVEL_OFF || (p.level < FPS_LEVEL_LISTED && !shim)) goto out;
     if (claim(&c) != 0) goto out;
@@ -829,56 +837,59 @@ EXPORT int execvpe(const char *file, char *const argv[], char *const envp[]) {
 
 /* execl, execle and execlp: the variadic arguments are counted first and
  * put in an array on the stack (or an mmap): execl and execle are
- * async-signal-safe in POSIX, so they may not allocate either. */
+ * async-signal-safe in POSIX, so they may not allocate either.
+ *
+ * The body is a macro, not a function given a va_list: where the va_list
+ * leaves the variadic function, gcc saves every argument register in its
+ * frame, the eight floating-point ones too (128 bytes), and the function
+ * it goes to is a second frame on the deepest path. Taking only pointers
+ * with va_arg here, it saves the integer ones alone (TestStackBound;
+ * aarch64's save area is larger than x86_64's). gcc does not inline a
+ * function that uses va_arg. */
 enum { VIA_EXECVE, VIA_EXECVP };
 #define SMALL_ARGS 16
 
-static int exec_va(int via, int with_envp, const char *file, const char *arg0, va_list ap) {
-    size_t n = 0;
-    if (arg0) {
-        va_list c;
-        va_copy(c, ap);
-        for (n = 1; va_arg(c, const char *); n++) {}
-        va_end(c);
-    }
-    size_t bytes = (n + 1) * sizeof(char *);
-    char *small[SMALL_ARGS];
-    char **argv = n < SMALL_ARGS ? small : map_scratch(bytes);
-    if (!argv) { errno = ENOMEM; return -1; }
-    if (arg0) {
-        argv[0] = (char *)arg0;
-        for (size_t i = 1; i < n; i++) argv[i] = va_arg(ap, char *);
-        (void)va_arg(ap, char *); /* the terminating NULL */
-    }
-    argv[n] = NULL;
-    char *const *envp = with_envp ? va_arg(ap, char *const *) : environ;
-    int r = via == VIA_EXECVP ? execvp(file, argv) : execve(file, argv, envp);
-    if (argv != small) unmap(argv, bytes);
-    return r;
-}
+#define EXEC_LIST(via, with_envp)                                              \
+    do {                                                                       \
+        va_list ap;                                                            \
+        size_t n = 0;                                                          \
+        /* glibc declares arg0 nonnull; execl(f, NULL) is argc 0 all the same, \
+         * so the check must not be optimized away. */                         \
+        const char *first = arg0;                                              \
+        __asm__("" : "+r"(first));                                             \
+        if (first) {                                                           \
+            va_start(ap, arg0);                                                \
+            for (n = 1; va_arg(ap, const char *); n++) {}                      \
+            va_end(ap);                                                        \
+        }                                                                      \
+        size_t bytes = (n + 1) * sizeof(char *);                               \
+        char *small[SMALL_ARGS];                                               \
+        char **argv = n < SMALL_ARGS ? small : map_scratch(bytes);             \
+        if (!argv) { errno = ENOMEM; return -1; }                              \
+        va_start(ap, arg0);                                                    \
+        if (first) {                                                           \
+            argv[0] = (char *)first;                                           \
+            for (size_t i = 1; i < n; i++) argv[i] = va_arg(ap, char *);       \
+            (void)va_arg(ap, char *); /* the terminating NULL */               \
+        }                                                                      \
+        argv[n] = NULL;                                                        \
+        char *const *envp = (with_envp) ? va_arg(ap, char *const *) : environ; \
+        va_end(ap);                                                            \
+        int r = (via) == VIA_EXECVP ? execvp(file, argv) : execve(file, argv, envp); \
+        if (argv != small) unmap(argv, bytes);                                 \
+        return r;                                                              \
+    } while (0)
 
 EXPORT int execl(const char *file, const char *arg0, ...) {
-    va_list ap;
-    va_start(ap, arg0);
-    int r = exec_va(VIA_EXECVE, 0, file, arg0, ap);
-    va_end(ap);
-    return r;
+    EXEC_LIST(VIA_EXECVE, 0);
 }
 
 EXPORT int execlp(const char *file, const char *arg0, ...) {
-    va_list ap;
-    va_start(ap, arg0);
-    int r = exec_va(VIA_EXECVP, 0, file, arg0, ap);
-    va_end(ap);
-    return r;
+    EXEC_LIST(VIA_EXECVP, 0);
 }
 
 EXPORT int execle(const char *file, const char *arg0, ...) {
-    va_list ap;
-    va_start(ap, arg0);
-    int r = exec_va(VIA_EXECVE, 1, file, arg0, ap);
-    va_end(ap);
-    return r;
+    EXEC_LIST(VIA_EXECVE, 1);
 }
 
 static int spawn_routed(spawn_fn real, int path_search, pid_t *pid, const char *file,
