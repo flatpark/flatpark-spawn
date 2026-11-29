@@ -1,4 +1,4 @@
-package config
+package spawnconf
 
 import (
 	"bytes"
@@ -23,8 +23,12 @@ func parse(t *testing.T, body string) (Config, *Error) {
 	if !errors.As(err, &ce) {
 		t.Fatalf("not an *Error: %v", err)
 	}
-	if !reflect.DeepEqual(c, Default()) {
-		t.Fatalf("an error must give the defaults, got %+v", c)
+	want := Default()
+	if ce.Strict {
+		want = strict()
+	}
+	if !reflect.DeepEqual(c, want) {
+		t.Fatalf("an error must give the defaults (strict %v), got %+v", ce.Strict, c)
 	}
 	return c, ce
 }
@@ -59,6 +63,7 @@ shims:
 		t.Fatal(e)
 	}
 	want := Config{
+		Default:           Fallback,
 		UseLoginShellPath: false,
 		IncludePath:       []string{"/opt/tools/bin", home + "/bin", "/opt/tools/bin"},
 		ExcludePath:       []string{"/snap/bin", home},
@@ -78,7 +83,7 @@ shims:
 func TestErrors(t *testing.T) {
 	for _, tc := range []struct{ body, want string }{
 		{"include_paths: [/x]\n", `config.yaml:1: unknown key "include_paths" (did you mean include_path?)`},
-		{"a: 1\nfrobnicate: 2\n", `config.yaml:1: unknown key "a" (known: use_login_shell_path, include_path, exclude_path, shims); config.yaml:2: unknown key "frobnicate"`},
+		{"zzzzzzzz: 1\nfrobnicate: 2\n", `config.yaml:1: unknown key "zzzzzzzz" (known: default, use_login_shell_path, include_path, exclude_path, shims, local, apps); config.yaml:2: unknown key "frobnicate"`},
 		{"use_login_shell_path: maybe\n", "config.yaml:1: use_login_shell_path must be true or false"},
 		{"use_login_shell_path:\n", "config.yaml:1: use_login_shell_path must be true or false"},
 		{"include_path: /opt/bin\n", "config.yaml:1: include_path must be a list"},
@@ -127,7 +132,7 @@ func TestPath(t *testing.T) {
 	}
 }
 
-func TestEffective(t *testing.T) {
+func TestSearchPath(t *testing.T) {
 	login := "/home/me/.local/bin:/usr/bin::/snap/bin:/usr/bin/:rel"
 	for _, tc := range []struct {
 		name string
@@ -147,7 +152,7 @@ func TestEffective(t *testing.T) {
 		{"login PATH off", Config{IncludePath: []string{"/opt/b", "/opt/c"}}, "/opt/b:/opt/c"},
 		{"empty", Config{}, ""},
 	} {
-		if got := tc.c.Effective(login); got != tc.want {
+		if got := tc.c.SearchPath(login); got != tc.want {
 			t.Errorf("%s:\n got  %q\n want %q", tc.name, got, tc.want)
 		}
 	}
@@ -204,7 +209,7 @@ func TestRender(t *testing.T) {
 		Include: []Dir{{"/opt/b", true}}, Exclude: []string{"/snap/bin"}, Effective: "/a",
 		Shims: []Shim{{Name: "nvim", Path: "/usr/bin/nvim"}}, Cwd: "/home/me"}
 	var out bytes.Buffer
-	if st := Render(&out, ok, home, &Sandbox{Dir: "/run/x/shims", Names: []string{"nvim"}}); st != 0 {
+	if st := Render(&out, ok, home, &AppShims{Dir: "/run/x/shims", Names: []string{"nvim"}}); st != 0 {
 		t.Fatalf("status %d\n%s", st, out.String())
 	}
 	for _, want := range []string{"config: ~/.config/flatpark-spawn/config.yaml (found)", "✓ 3 directories", "✓ /opt/b",
@@ -221,7 +226,7 @@ func TestRender(t *testing.T) {
 	bad.Include = []Dir{{"/opt/old", false}}
 	bad.Shims = append(bad.Shims, Shim{Name: "rg", Checked: []string{"/a"}})
 	out.Reset()
-	if st := Render(&out, bad, home, &Sandbox{Dir: "/run/x/shims", Missing: true}); st != 1 {
+	if st := Render(&out, bad, home, &AppShims{Dir: "/run/x/shims", Missing: true}); st != 1 {
 		t.Fatalf("status %d", st)
 	}
 	for _, want := range []string{"✗ /opt/old", "directory does not exist", "✗ rg", "not created", "no shims yet", "restart it"} {

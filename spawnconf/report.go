@@ -1,4 +1,4 @@
-package config
+package spawnconf
 
 import (
 	"encoding/json"
@@ -9,12 +9,20 @@ import (
 )
 
 // Report is what the host knows about the configuration, for `check` and
-// for making shims. The agent fills it in on the host and sends it to the
-// sandbox as JSON; Render prints it.
+// for an app's start (its level and shims). The agent fills it in on the
+// host and sends it to the sandbox as JSON; Render prints it.
 type Report struct {
-	File   string   `json:"file"`
-	Exists bool     `json:"exists"`
-	Errors []string `json:"errors,omitempty"` // "file:line: message"
+	File     string   `json:"file"`
+	Exists   bool     `json:"exists"`
+	Errors   []string `json:"errors,omitempty"`   // "file:line: message"
+	Warnings []string `json:"warnings,omitempty"` // the same; the file is used
+
+	// The app asking (inside an app), its level and whether the file has
+	// apps.<id> for it.
+	AppID      string `json:"app_id,omitempty"`
+	Level      Level  `json:"level,omitempty"`
+	Configured bool   `json:"configured,omitempty"`
+	Default    Level  `json:"default,omitempty"`
 
 	UseLogin  bool     `json:"use_login"`
 	LoginDirs int      `json:"login_dirs"` // entries of the login PATH used
@@ -31,8 +39,9 @@ type Dir struct {
 	Exists bool   `json:"exists"`
 }
 
-// Shim is one name of shims: the host executable it resolves to, or ""
-// with the directories that were searched.
+// Shim is one name of the shims (and, in a Report for an app's start, of
+// forward): the host executable it resolves to, or "" with the
+// directories that were searched.
 type Shim struct {
 	Name    string   `json:"name"`
 	Path    string   `json:"path,omitempty"`
@@ -59,9 +68,9 @@ func (r Report) Found() []string {
 	return out
 }
 
-// Sandbox is the shim directory as `check` finds it inside the app: its
+// AppShims is the shim directory as `check` finds it inside the app: its
 // path and the names in it (nil Names with Missing: no directory).
-type Sandbox struct {
+type AppShims struct {
 	Dir     string
 	Names   []string
 	Missing bool
@@ -69,7 +78,7 @@ type Sandbox struct {
 
 // Render prints the report as `check` does and returns its exit status:
 // 1 for a configuration error or any ✗, else 0 (warnings included).
-func Render(w io.Writer, r Report, home string, sb *Sandbox) int {
+func Render(w io.Writer, r Report, home string, sb *AppShims) int {
 	status := 0
 	short := func(p string) string {
 		if home != "" && (p == home || strings.HasPrefix(p, home+"/")) {
@@ -87,10 +96,28 @@ func Render(w io.Writer, r Report, home string, sb *Sandbox) int {
 		for _, e := range r.Errors {
 			fmt.Fprintf(w, "✗ %s\n", e)
 		}
-		fmt.Fprintln(w, "\nThe file is ignored until this is fixed: commands are looked up as without a configuration.")
+		if r.Level == Explicit {
+			fmt.Fprintln(w, "\nThe file is ignored until this is fixed. Because it sets apps: or default:, every app runs")
+			fmt.Fprintln(w, "at level explicit meanwhile: only shims and explicit calls reach the host.")
+		} else {
+			fmt.Fprintln(w, "\nThe file is ignored until this is fixed: every app runs with the defaults (level fallback).")
+		}
 		return 1
 	}
+	for _, e := range r.Warnings {
+		fmt.Fprintf(w, "! %s\n", e)
+	}
 	fmt.Fprintln(w)
+	if r.Default != "" {
+		fmt.Fprintf(w, "default                %s\n", r.Default)
+	}
+	if r.AppID != "" {
+		from := "default"
+		if r.Configured {
+			from = "apps." + r.AppID
+		}
+		fmt.Fprintf(w, "this app               %s (%s, from %s)\n", r.Level, r.AppID, from)
+	}
 	if r.UseLogin {
 		fmt.Fprintf(w, "use_login_shell_path   ✓ %d directories (login shell in %s)\n", r.LoginDirs, short(r.Cwd))
 	} else {

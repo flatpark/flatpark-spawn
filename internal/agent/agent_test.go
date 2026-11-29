@@ -13,8 +13,8 @@ import (
 
 	"golang.org/x/sys/unix"
 
-	"github.com/flatpark/flatpark-spawn/internal/config"
 	"github.com/flatpark/flatpark-spawn/internal/names"
+	"github.com/flatpark/flatpark-spawn/spawnconf"
 
 	"github.com/flatpark/flatpark-spawn/internal/proto"
 	"github.com/flatpark/flatpark-spawn/internal/pty"
@@ -678,13 +678,13 @@ func TestAgentShimsAndCheck(t *testing.T) {
 	writeExe(t, login, "nvim", "#!/bin/sh\n")
 	cwd := t.TempDir()
 	cfg := filepath.Join(t.TempDir(), "config.yaml")
-	report := func(mode string) config.Report {
+	report := func(mode string) spawnconf.Report {
 		t.Helper()
 		r := runAgentWith(t, agentRun{args: []string{mode, cwd}, loginPath: login, seedCwd: cwd, config: cfg})
 		if r.reply.Kind != proto.Report || r.stderr != "" || r.stdout != "" {
 			t.Fatalf("%s: %+v", mode, r)
 		}
-		rep, err := config.DecodeReport(r.reply.Msg)
+		rep, err := spawnconf.DecodeReport(r.reply.Msg)
 		if err != nil {
 			t.Fatal(err)
 		}

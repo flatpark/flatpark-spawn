@@ -19,13 +19,14 @@ GOARCH_aarch64 := arm64
 GOARCH := $(GOARCH_$(ARCH))
 
 GEN_GO  := internal/names/names.go
+GEN_PUB := spawnconf/names.go
 GEN_H   := $(BUILD)/gen/names.h
 BIN     := $(BUILD)/payload/bin/$(NAME)
 SO      := $(BUILD)/payload/lib/$(LIB)
 ENABLE  := $(BUILD)/payload/enable.sh
 TARBALL := $(BUILD)/dist/$(NAME)-$(VERSION)-$(ARCH).tar.gz
 
-GO_SRC  := $(shell find cmd internal -name '*.go' -not -name '*_test.go' 2>/dev/null) go.mod go.sum
+GO_SRC  := $(shell find cmd internal spawnconf -name '*.go' -not -name '*_test.go' 2>/dev/null) go.mod go.sum
 C_SRC   := preload/preload.c preload/route.c preload/route.h
 CFLAGS_ALL := -std=c11 -O2 -fPIC -Wall -Wextra -Werror -fvisibility=hidden \
 	-D_FORTIFY_SOURCE=2 -I$(BUILD)/gen -Ipreload
@@ -39,7 +40,7 @@ SED_NAMES := sed -e 's|@NAME@|$(NAME)|g' -e 's|@ENV_PREFIX@|$(ENV_PREFIX)|g' \
 
 all: lint test build
 
-gen: $(GEN_GO) $(GEN_H)
+gen: $(GEN_GO) $(GEN_PUB) $(GEN_H)
 
 $(GEN_GO): names.mk scripts/gen-names.sh
 	mkdir -p $(dir $@)
@@ -50,6 +51,10 @@ $(GEN_GO): names.mk scripts/gen-names.sh
 	MODE_SHELL='$(MODE_SHELL)' MODE_SOCKET='$(MODE_SOCKET)' MODE_SHIMS='$(MODE_SHIMS)' MODE_AGENT='$(MODE_AGENT)' \
 	./scripts/gen-names.sh go > $@.tmp && mv $@.tmp $@ && $(GOFMT) -w $@
 
+$(GEN_PUB): names.mk scripts/gen-names.sh
+	NAME='$(NAME)' ENV_PREFIX='$(ENV_PREFIX)' \
+	./scripts/gen-names.sh spawnconf > $@.tmp && mv $@.tmp $@ && $(GOFMT) -w $@
+
 $(GEN_H): names.mk scripts/gen-names.sh
 	mkdir -p $(dir $@)
 	NAME='$(NAME)' ENV_PREFIX='$(ENV_PREFIX)' LIB='$(LIB)' MOUNT='$(MOUNT)' \
@@ -58,14 +63,14 @@ $(GEN_H): names.mk scripts/gen-names.sh
 	MODE_SOCKET='$(MODE_SOCKET)' \
 	./scripts/gen-names.sh c > $@.tmp && mv $@.tmp $@
 
-# Fails when names.mk and the committed Go file disagree (CI).
+# Fails when names.mk and the committed Go files disagree (CI).
 check-gen: $(GEN_H)
-	@$(MAKE) -s -B $(GEN_GO) >/dev/null
-	@git diff --quiet -- $(GEN_GO) || { echo "$(GEN_GO) is stale: run make gen and commit"; exit 1; }
+	@$(MAKE) -s -B $(GEN_GO) $(GEN_PUB) >/dev/null
+	@git diff --quiet -- $(GEN_GO) $(GEN_PUB) || { echo "$(GEN_GO) or $(GEN_PUB) is stale: run make gen and commit"; exit 1; }
 
 build: $(BIN) $(SO) $(ENABLE)
 
-$(BIN): $(GO_SRC) $(GEN_GO)
+$(BIN): $(GO_SRC) $(GEN_GO) $(GEN_PUB)
 	mkdir -p $(dir $@)
 	CGO_ENABLED=0 GOOS=linux GOARCH=$(GOARCH) $(GO) build -trimpath -buildvcs=false \
 		-ldflags '-s -w -X $(MODULE)/internal/names.Version=$(VERSION)' -o $@ ./cmd/$(NAME)
@@ -96,7 +101,7 @@ test: $(GEN_H)
 
 lint: $(GEN_H) build
 	$(GO) vet ./...
-	@out="$$($(GOFMT) -l cmd internal)"; \
+	@out="$$($(GOFMT) -l cmd internal spawnconf)"; \
 	if [ -n "$$out" ]; then echo "gofmt -l reports:"; echo "$$out"; exit 1; fi
 	./scripts/check-glibc.sh $(SO) $(GLIBC_MAX)
 	@for f in $$(find . -path ./.git -prune -o -path ./.build -prune -o -path ./.pi-task -prune -o \
