@@ -22,7 +22,7 @@ import (
 // starts a program through one exec entry point, shims a shim directory
 // and sbin a directory standing in for the sandbox's own /usr/bin.
 type world struct {
-	dir, mount, lib, launch, helper, shims, sbin string
+	dir, mount, lib, launch, helper, shims, sbin, cache string
 }
 
 var (
@@ -111,8 +111,9 @@ func setup(t *testing.T) world {
 		w.launch = filepath.Join(dir, "launch")
 		w.shims = filepath.Join(dir, "shims")
 		w.sbin = filepath.Join(dir, "sbin")
+		w.cache = filepath.Join(dir, "cache")
 		src, gen := filepath.Join(dir, "src"), filepath.Join(dir, "gen")
-		for _, d := range []string{src, gen, filepath.Join(w.mount, "lib"), filepath.Join(w.mount, "bin"), w.shims, w.sbin} {
+		for _, d := range []string{src, gen, filepath.Join(w.mount, "lib"), filepath.Join(w.mount, "bin"), w.shims, w.sbin, w.cache} {
 			if buildErr = os.MkdirAll(d, 0o755); buildErr != nil {
 				return
 			}
@@ -157,7 +158,11 @@ func setup(t *testing.T) world {
 				return
 			}
 		}
-		buildErr = os.WriteFile(filepath.Join(w.sbin, "fps-both"), []byte("#!/bin/sh\necho \"local: fps-both $*\"\n"), 0o755)
+		if buildErr = os.WriteFile(filepath.Join(w.sbin, "fps-both"), []byte("#!/bin/sh\necho \"local: fps-both $*\"\n"), 0o755); buildErr != nil {
+			return
+		}
+		// The tests written before 0.3 run at level full (0.2).
+		buildErr = os.WriteFile(filepath.Join(w.cache, "policy"), []byte("gen 1\nlevel full\n"), 0o600)
 		built = w
 	})
 	if buildErr != nil {
@@ -178,10 +183,92 @@ func TestMain(m *testing.M) {
 	os.Exit(code)
 }
 
-// env: our library preloaded and enabled, PATH as given.
+// env: our library preloaded and enabled, PATH as given, the cache (and
+// its policy file, level full) in w.cache.
 func (w world) env(path string, extra ...string) []string {
-	e := []string{"PATH=" + path, "HOME=" + w.dir, "LC_ALL=C", "LD_PRELOAD=" + w.lib, "FLATPARK_SPAWN_ENABLE=1"}
+	e := []string{"PATH=" + path, "HOME=" + w.dir, "LC_ALL=C", "LD_PRELOAD=" + w.lib, "FLATPARK_SPAWN_ENABLE=1",
+		"FLATPARK_SPAWN_CACHE=" + w.cache}
 	return append(e, extra...)
+}
+
+// policyDir is a cache directory of its own with a policy file of text
+// ("" for no file).
+func policyDir(t *testing.T, text string) string {
+	t.Helper()
+	dir := t.TempDir()
+	if text != "" {
+		if err := os.WriteFile(filepath.Join(dir, "policy"), []byte(text), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return dir
+}
+
+// TestPolicyLevels: the library decides by the policy file's level and
+// lists (DESIGN.md, 级别): at explicit and off, and without a policy file,
+// it routes nothing (a shim aside); listed only what forward names;
+// fallback the sandbox's own command first.
+func TestPolicyLevels(t *testing.T) {
+	w := setup(t)
+	// Without the shim directory: a name not routed would find the shim
+	// (and the shim mode decide), which TestShims covers.
+	path := w.sbin + ":/usr/bin:/bin"
+	const enoent = "ENOENT"
+	for _, tc := range []struct {
+		name, policy string
+		mode, prog   string
+		args         []string
+		want         string
+	}{
+		{"no policy file: explicit", "", "spawnp", "fps-hostonly", nil, enoent},
+		{"off", "level off\n", "execvp", "fps-hostonly", nil, enoent},
+		{"off: not even a shim", "level off\n", "execve", filepath.Join(w.shims, "fps-hostonly"), nil, "shim: fps-hostonly "},
+		{"explicit", "level explicit\nforward fps-hostonly\n", "spawnp", "fps-hostonly", nil, enoent},
+		{"explicit: a shim by its path", "level explicit\n", "execve", filepath.Join(w.shims, "fps-hostonly"), nil, "host: fps-hostonly argc=0"},
+		{"listed, not under forward", "level listed\nforward git\n", "spawnp", "fps-hostonly", nil, enoent},
+		{"listed, under forward (fork, then execve of the name)", "level listed\nforward fps-hostonly\n", "fork", "fps-hostonly", nil, "host: fps-hostonly argc=0"},
+		{"listed, under forward (execvp)", "level listed\nforward fps-hostonly\n", "execvp", "fps-hostonly", []string{"x"}, "host: fps-hostonly argc=1"},
+		{"listed, local wins", "level listed\nforward fps-hostonly\nlocal fps-hostonly\n", "execvp", "fps-hostonly", nil, enoent},
+		{"fallback: the sandbox has it", "level fallback\n", "spawnp", "fps-both", nil, "local: fps-both "},
+		{"fallback: the sandbox lacks it", "level fallback\n", "spawnp", "fps-hostonly", nil, "host: fps-hostonly argc=0"},
+		{"fallback: under forward", "level fallback\nforward fps-both\n", "spawnp", "fps-both", nil, "host: fps-both argc=0"},
+		{"full", "level full\n", "spawnp", "fps-both", nil, "host: fps-both argc=0"},
+		{"full, local", "level full\nlocal fps-both\n", "spawnp", "fps-both", nil, "local: fps-both "},
+		{"an unknown level: explicit", "level everything\n", "spawnp", "fps-hostonly", nil, enoent},
+		{"too large: explicit", "level full\n" + strings.Repeat("local x\n", 2100), "spawnp", "fps-hostonly", nil, enoent},
+	} {
+		env := w.env(path, "FLATPARK_SPAWN_SHIMS="+w.shims)
+		env[len(env)-2] = "FLATPARK_SPAWN_CACHE=" + policyDir(t, tc.policy)
+		out, errs, code := w.start(t, env, tc.mode, append([]string{tc.prog}, tc.args...)...)
+		if tc.want == enoent {
+			// fork: exec-probe's child exits 111 without a message.
+			if code != 111 || out != "" || (tc.mode != "fork" && !strings.Contains(errs, "No such file or directory")) {
+				t.Errorf("%s: want ENOENT, got exit %d %q %q", tc.name, code, out, errs)
+			}
+			continue
+		}
+		if out != tc.want+"\n" || code != 0 {
+			t.Errorf("%s: got exit %d %q (stderr %q), want %q", tc.name, code, out, errs, tc.want)
+		}
+	}
+}
+
+// TestPolicyReread: a new policy file (renamed over the old one, as the
+// command writes it) takes effect at the next exec of the same process; the
+// one before it came from the library's copy.
+func TestPolicyReread(t *testing.T) {
+	w := setup(t)
+	dir := policyDir(t, "gen 1\nlevel full\n")
+	next := filepath.Join(dir, "next")
+	if err := os.WriteFile(next, []byte("gen 2\nlevel fallback\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	env := w.env(w.sbin + ":/usr/bin:/bin")
+	env[len(env)-1] = "FLATPARK_SPAWN_CACHE=" + dir
+	out, errs, code := w.start(t, env, "repolicy", next, "fps-both")
+	if want := "host: fps-both argc=0\nhost: fps-both argc=0\nlocal: fps-both \n"; out != want || code != 0 {
+		t.Errorf("got exit %d %q (stderr %q), want %q", code, out, errs, want)
+	}
 }
 
 func (w world) start(t *testing.T, env []string, mode string, child ...string) (string, string, int) {

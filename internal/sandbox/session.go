@@ -32,6 +32,9 @@ type Call struct {
 	// Ctty marks an intentional Extra[agent.CttyFD] mapping in the agent argv;
 	// the explicit marker avoids guessing from an unrelated inherited fd 5.
 	Ctty bool
+	// Via is the kind of request (agent.Via*), for the app's level;
+	// "" for a mode that has none (probe, check, socket).
+	Via string
 }
 
 // Running is a started agent.
@@ -94,6 +97,17 @@ func Start(c Call) (*Running, error) {
 	// command's.
 	if p := os.Getenv(names.Env("CONFIG")); filepath.IsAbs(p) {
 		agentArgs = append(agentArgs, agent.ConfigArg+p)
+	}
+	// FLATPARK_SPAWN_STATE: the same for the status files' directory.
+	if p := os.Getenv(names.Env("STATE")); filepath.IsAbs(p) {
+		agentArgs = append(agentArgs, agent.StateArg+p)
+	}
+	// Which app asks (the agent checks it), and how.
+	if id := os.Getenv("FLATPAK_ID"); id != "" {
+		agentArgs = append(agentArgs, agent.AppArg+id)
+	}
+	if c.Via != "" {
+		agentArgs = append(agentArgs, agent.ViaArg+c.Via)
 	}
 	agentArgs = append(agentArgs, c.Args...)
 	argv := append([]string{fmt.Sprintf("/proc/self/fd/%d", agent.SelfFD), names.ModeAgent}, agentArgs...)

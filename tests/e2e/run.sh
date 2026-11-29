@@ -25,9 +25,11 @@
 #                ~/.cache/fps-test-mise.* and the links mise makes to it in
 #                ~/.local/state/mise/tracked-configs,
 #                $XDG_RUNTIME_DIR/app/<test ids>, .build/e2e-run (with the
-#                e2e's own config.yaml: the test apps carry
-#                FLATPARK_SPAWN_CONFIG=.build/e2e-run/config/config.yaml, so
-#                the agent never reads ~/.config/flatpark-spawn),
+#                e2e's own config.yaml and state directory: the test apps
+#                carry FLATPARK_SPAWN_CONFIG=.build/e2e-run/config/config.yaml
+#                and FLATPARK_SPAWN_STATE=.build/e2e-run/state, so the agent
+#                never reads ~/.config/flatpark-spawn nor writes below
+#                ~/.local/state; checked at the end),
 #                $XDG_RUNTIME_DIR/flatpark-spawn if it did not exist (if it
 #                did, only the entries of the temporary mise project)
 set -eu
@@ -50,6 +52,10 @@ BASEAPP=app/org.electronjs.Electron2.BaseApp/$ARCH/26.08
 RUNDIR=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
 HOSTCACHE=$RUNDIR/flatpark-spawn
 HOSTBIN=$HOME/.local/bin
+# Where the agent would write status files without FLATPARK_SPAWN_STATE.
+REAL_STATUS=${XDG_STATE_HOME:-$HOME/.local/state}/flatpark-spawn/status
+real_status() { ls "$REAL_STATUS"/org.flatpark.SpawnE2E* 2>/dev/null || true; }
+REAL_STATUS_BEFORE=$(real_status)
 TARBALL=${TARBALL:-$(ls -t "$ROOT"/.build/dist/flatpark-spawn-*-"$ARCH".tar.gz 2>/dev/null | head -n1)}
 
 HTTP_PID=
@@ -115,6 +121,11 @@ cleanup() {
     [ -z "$left" ] || { echo "e2e: left installed: $left" >&2; rc=1; }
     if flatpak --user remotes --columns=name | grep -qx "$REMOTE"; then
         echo "e2e: remote $REMOTE left" >&2
+        rc=1
+    fi
+    if [ "$(real_status)" != "$REAL_STATUS_BEFORE" ]; then
+        echo "e2e: status files of the test apps appeared in $REAL_STATUS (FLATPARK_SPAWN_STATE not honoured):" >&2
+        real_status >&2
         rc=1
     fi
     if [ "$(protected_state)" != "$PROTECTED_BEFORE" ]; then
@@ -192,7 +203,7 @@ for v in Fd Gnome; do
     sed -E -e 's/org\.flatpark\.SpawnTest\./org.flatpark.SpawnE2E./' \
         -e 's/^  org\.flatpark\.Spawn:$/  org.flatpark.SpawnE2E:/' \
         -e "s|path: \.\./fixtures|path: $ROOT/tests/e2e/fixtures|" \
-        -e "s|^  - --talk-name=org.freedesktop.Flatpak\$|&\\n  - --env=FLATPARK_SPAWN_CONFIG=$WORK/config/config.yaml|" \
+        -e "s|^  - --talk-name=org.freedesktop.Flatpak\$|&\\n  - --env=FLATPARK_SPAWN_CONFIG=$WORK/config/config.yaml\\n  - --env=FLATPARK_SPAWN_STATE=$WORK/state|" \
         "$ROOT/tests/e2e/apps/org.flatpark.SpawnTest.$v.yml" >"$WORK/apps/$EXT.$v.yml"
 done
 log "building $PARENT (stand-in, never published)"
@@ -264,13 +275,23 @@ echo "ctty=$ctty devtty=$dev size=$size stdin=$in"
 exit 7
 SH
 printf '#!/bin/sh\nexec sleep 20\n' >"$HOSTBIN/fps-test-wait"
+# For levels.sh: a name under forward, one under forward and local, one
+# made a shim.
+printf '#!/bin/sh\necho fwd-ok\n' >"$HOSTBIN/fps-test-fwd"
+printf '#!/bin/sh\necho local-listed-ran-on-the-host\n' >"$HOSTBIN/fps-test-local"
+printf '#!/bin/sh\necho shimmed-ok\n' >"$HOSTBIN/fps-test-shimmed"
 chmod 755 "$HOSTBIN"/fps-test-*
 "${SHELL:-/bin/sh}" -lic 'command -v fps-test-hostonly' </dev/null >/dev/null 2>&1 ||
     die "$HOSTBIN is not in the login shell's PATH; the matrix needs it there"
 
-# The configuration the agent reads (absent unless a check writes it) and
-# a host directory only include_path names.
-mkdir -p "$WORK/config" "$WORK/include-bin"
+# The configuration the agent reads, and a host directory only
+# include_path names. The matrix and the timings run at level full, 0.2's
+# behaviour (0.3's default is fallback): the base configuration says so,
+# and every check that writes its own file starts from it (levels.sh
+# sets every level itself).
+mkdir -p "$WORK/config" "$WORK/include-bin" "$WORK/state"
+BASECFG='default: full'
+printf '%s\n' "$BASECFG" >"$WORK/config/config.yaml"
 printf '#!/bin/sh\necho "incl-ok PATH=$PATH"\n' >"$WORK/include-bin/fps-test-incl"
 chmod 755 "$WORK/include-bin/fps-test-incl"
 
@@ -278,7 +299,13 @@ failed=0
 for a in $APPS; do
     log "matrix: $a"
     # shellcheck disable=SC2097,SC2098 # $WORK is the same value inside and out
-    WORK=$WORK CFG=$WORK/config/config.yaml INC=$WORK/include-bin sh "$ROOT/tests/e2e/matrix.sh" "$a" || failed=1
+    WORK=$WORK CFG=$WORK/config/config.yaml BASECFG=$BASECFG INC=$WORK/include-bin sh "$ROOT/tests/e2e/matrix.sh" "$a" || failed=1
+done
+for a in $APPS; do
+    log "levels: $a"
+    # shellcheck disable=SC2097,SC2098
+    WORK=$WORK CFG=$WORK/config/config.yaml BASECFG=$BASECFG STATE=$WORK/state RUNDIR=$RUNDIR \
+        sh "$ROOT/tests/e2e/levels.sh" "$a" || failed=1
 done
 for a in $APPS; do
     log "timings: $a (medians)"

@@ -16,6 +16,7 @@ const (
 	CacheCwd      = "d"
 	CacheHost     = "host"
 	CacheNone     = "none"
+	CachePolicy   = "policy"
 	ShimDir       = "shims"
 	HostPathCache = "login-path.d"
 
@@ -24,7 +25,6 @@ const (
 	ModeLookup = "--x-lookup"
 	ModeShell  = "--x-shell"
 	ModeSocket = "--x-socket"
-	ModeShims  = "--x-shims"
 	ModeAgent  = "--x-agent"
 )
 

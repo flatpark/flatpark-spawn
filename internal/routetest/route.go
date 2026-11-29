@@ -40,6 +40,7 @@ const (
 	LevelListed   = int(C.FPS_LEVEL_LISTED)
 	LevelFallback = int(C.FPS_LEVEL_FALLBACK)
 	LevelFull     = int(C.FPS_LEVEL_FULL)
+	PolicyMax     = int(C.FPS_POLICY_MAX)
 )
 
 // Ctx is the input of one decision.

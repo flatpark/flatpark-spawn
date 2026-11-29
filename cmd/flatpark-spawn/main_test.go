@@ -133,6 +133,12 @@ func TestShimMode(t *testing.T) {
 			"fps-shimonly", nil, "", "fps-shimonly: command not found\n", 127, true, ""},
 		{"its own local fallback calling it again: stops", []string{"FLATPARK_SPAWN_SHIM_DEPTH=1"},
 			"fps-both", nil, "", "flatpark-spawn: shim fps-both: run again from its own local fallback", 126, false, ""},
+		{"policy at level explicit: shims still go to the host", w.policy(t, "explicit", ""),
+			"fps-both", []string{"c"}, localOut("c"), "", 0, true, ""},
+		{"policy at level off: local, the host not asked", w.policy(t, "off", ""),
+			"fps-both", nil, localOut(""), "", 0, false, ""},
+		{"policy's local: local, the host not asked", w.policy(t, "full", "local fps-both\n"),
+			"fps-both", nil, localOut(""), "", 0, false, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			before := w.bus.Load()
@@ -191,21 +197,70 @@ func TestCheckOnTheHost(t *testing.T) {
 	}
 }
 
-// TestMakeShimsKeepsTheOldSetOnFailure: enable.sh's --x-shims when the host
-// cannot be asked (here: the session bus refuses) says so, exits non-zero
-// (enable.sh ignores that and goes on) and leaves the shims as they were.
-func TestMakeShimsKeepsTheOldSetOnFailure(t *testing.T) {
+// policy writes a policy file at level, with extra lines, into a cache
+// directory of its own and returns the environment naming it.
+func (w shimWorld) policy(t *testing.T, level, extra string) []string {
+	t.Helper()
+	dir, err := os.MkdirTemp(w.root, "cache-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "policy"), []byte("gen 1\nlevel "+level+"\n"+extra), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return []string{"FLATPARK_SPAWN_CACHE=" + dir}
+}
+
+// TestProbeWithoutTheHost: enable.sh's --x-probe when HostCommand cannot
+// be used (here: the session bus refuses, as for an app without the
+// permission) exits 1 without a word, writes no policy and leaves the
+// shims as they were.
+func TestProbeWithoutTheHost(t *testing.T) {
 	w := newShimWorld(t)
 	self := filepath.Join(w.root, "flatpark-spawn")
-	_, errs, code := w.run(t, nil, self, "--x-shims", w.shims)
-	if code != 1 || !strings.Contains(errs, "flatpark-spawn: shims not updated: ") {
-		t.Errorf("exit %d, stderr %q", code, errs)
+	cache := filepath.Dir(w.shims) // <cache>/shims
+	out, errs, code := w.run(t, nil, self, "--x-probe", cache)
+	if code != 1 || out != "" || errs != "" {
+		t.Errorf("exit %d, stdout %q, stderr %q", code, out, errs)
 	}
-	entries, err := os.ReadDir(w.shims)
-	if err != nil || len(entries) != 2 {
+	if entries, err := os.ReadDir(w.shims); err != nil || len(entries) != 2 {
 		t.Errorf("old set: %v %v", entries, err)
 	}
-	if _, _, code := w.run(t, nil, self, "--x-shims", "relative"); code != 2 {
-		t.Errorf("relative directory: exit %d", code)
+	if _, err := os.Stat(filepath.Join(cache, "policy")); err == nil {
+		t.Error("a policy file was written")
+	}
+	if _, _, code := w.run(t, nil, self, "--x-probe"); code != 1 {
+		t.Errorf("without a cache directory: exit %d", code)
+	}
+}
+
+// TestShellFallbackByLevel: bash's command_not_found_handle asks the host
+// only where the app's level lets a name the sandbox lacks go there.
+func TestShellFallbackByLevel(t *testing.T) {
+	w := newShimWorld(t)
+	self := filepath.Join(w.root, "flatpark-spawn")
+	for _, tc := range []struct {
+		name  string
+		env   []string
+		asked bool
+	}{
+		{"no policy file: explicit", nil, false},
+		{"explicit", w.policy(t, "explicit", "forward fps-x\n"), false},
+		{"listed, not under forward", w.policy(t, "listed", "forward git\n"), false},
+		{"listed, under forward", w.policy(t, "listed", "forward fps-x\n"), true},
+		{"fallback", w.policy(t, "fallback", ""), true},
+		{"full", w.policy(t, "full", ""), true},
+		{"full, local", w.policy(t, "full", "local fps-x\n"), false},
+		{"full, FLATPARK_SPAWN_LOCAL", append(w.policy(t, "full", ""), "FLATPARK_SPAWN_LOCAL=fps-x"), false},
+		{"a level this version does not know: explicit", w.policy(t, "everything", ""), false},
+	} {
+		before := w.bus.Load()
+		out, errs, code := w.run(t, tc.env, self, "--x-shell", "sh", "fps-x", "a")
+		if out != "" || code != 127 || !strings.HasSuffix(errs, "sh: fps-x: command not found\n") {
+			t.Errorf("%s: exit %d %q %q", tc.name, code, out, errs)
+		}
+		if asked := w.bus.Load() > before; asked != tc.asked {
+			t.Errorf("%s: asked the host %v, want %v", tc.name, asked, tc.asked)
+		}
 	}
 }

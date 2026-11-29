@@ -61,6 +61,9 @@ enum fps_route fps_route_exec(const struct fps_ctx *ctx, const char *file,
  *   forward <name or absolute path>
  *   local <name>
  * written by the command after every answer of the host agent. */
+/* The longest policy file read (proto.MaxPolicy); a longer one counts as
+ * missing, i.e. level explicit. */
+#define FPS_POLICY_MAX 16384
 /* The level the text names; FPS_LEVEL_EXPLICIT without a (known) level. */
 int fps_policy_level(const char *policy);
 /* Whether a line "<key> <value>" is in the text. */

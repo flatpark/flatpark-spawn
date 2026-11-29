@@ -28,6 +28,7 @@ const (
 	CacheCwd      = "$CACHE_CWD"
 	CacheHost     = "$CACHE_HOST"
 	CacheNone     = "$CACHE_NONE"
+	CachePolicy   = "$CACHE_POLICY"
 	ShimDir       = "$SHIM_DIR"
 	HostPathCache = "$HOST_PATH_CACHE"
 
@@ -36,7 +37,6 @@ const (
 	ModeLookup = "$MODE_LOOKUP"
 	ModeShell  = "$MODE_SHELL"
 	ModeSocket = "$MODE_SOCKET"
-	ModeShims  = "$MODE_SHIMS"
 	ModeAgent  = "$MODE_AGENT"
 )
 
@@ -78,6 +78,7 @@ c)
 #define FPS_CACHE_CWD_DIR "$CACHE_CWD"
 #define FPS_CACHE_HOST_DIR "$CACHE_HOST"
 #define FPS_CACHE_NONE_DIR "$CACHE_NONE"
+#define FPS_CACHE_POLICY "$CACHE_POLICY"
 #define FPS_MODE_EXEC "$MODE_EXEC"
 #define FPS_MODE_LOOKUP "$MODE_LOOKUP"
 #define FPS_MODE_SHELL "$MODE_SHELL"

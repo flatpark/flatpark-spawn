@@ -269,8 +269,9 @@ func TestExecEnv(t *testing.T) {
 // The agent runs here as a child process with the control socket on fd 3,
 // exactly as HostCommand sets it up on the host.
 //
-// No test may read the real ~/.config/flatpark-spawn/config.yaml: before
-// anything runs, FLATPARK_SPAWN_CONFIG and XDG_CONFIG_HOME point into a
+// No test may read the real ~/.config/flatpark-spawn/config.yaml or write
+// below the real ~/.local/state: before anything runs, FLATPARK_SPAWN_CONFIG,
+// FLATPARK_SPAWN_STATE, XDG_CONFIG_HOME and XDG_STATE_HOME point into a
 // temporary directory, for this process and every agent it starts.
 func TestMain(m *testing.M) {
 	if os.Getenv("FPS_TEST_AGENT") == "1" {
@@ -281,7 +282,9 @@ func TestMain(m *testing.M) {
 		panic(err)
 	}
 	os.Setenv("XDG_CONFIG_HOME", dir)
+	os.Setenv("XDG_STATE_HOME", filepath.Join(dir, "xdg-state"))
 	os.Setenv(names.Env("CONFIG"), filepath.Join(dir, "none", "config.yaml"))
+	os.Setenv(names.Env("STATE"), filepath.Join(dir, "state"))
 	code := m.Run()
 	os.RemoveAll(dir)
 	os.Exit(code)
@@ -308,6 +311,7 @@ type agentRun struct {
 	overlay   map[string]string // the caller's environment
 	ctty      *os.File          // passed as CttyFD (fd 5) when set
 	config    string            // passed as ConfigArg when set
+	flags     []string          // more agent flags (AppArg, ViaArg, StateArg)
 }
 
 func runAgent(t *testing.T, path string, args ...string) agentResult {
@@ -353,6 +357,9 @@ func runAgentWith(t *testing.T, r agentRun) agentResult {
 	args := r.args
 	if r.config != "" {
 		args = append([]string{args[0], ConfigArg + r.config}, args[1:]...)
+	}
+	if len(r.flags) > 0 {
+		args = append(append([]string{args[0]}, r.flags...), args[1:]...)
 	}
 	cmd := exec.Command(os.Args[0])
 	cmd.Env = append(os.Environ(), "FPS_TEST_AGENT=1", "FPS_TEST_ARGS="+strings.Join(args, "\x1f"),
@@ -411,7 +418,7 @@ func TestAgentTellsNotFoundFromExit127(t *testing.T) {
 	if ok.reply.Kind != proto.Found || ok.status != 0 || ok.stdout != "hi there "+cwd+"\n" {
 		t.Fatalf("argv and cwd: %+v", ok)
 	}
-	if ok.reply.Gen == "" || ok.reply.Gen != Generation(bin) {
+	if !strings.HasPrefix(ok.reply.Gen, Generation(bin)+".") {
 		t.Fatalf("generation %q", ok.reply.Gen)
 	}
 	if ok.reply.Path != filepath.Join(bin, "says-hi") || ok.reply.LoginPath != bin || ok.reply.Shell != "/bin/sh" {
@@ -628,9 +635,11 @@ func TestAgentConfig(t *testing.T) {
 		return runAgentWith(t, agentRun{args: args, loginPath: login + ":" + excl, seedCwd: cwd, config: cfg})
 	}
 
-	// No file: 0.1, the login PATH unchanged.
+	// No file: 0.1, the login PATH unchanged; the generation carries the
+	// (default) policy's.
 	noFile := run(ModeExec, cwd, "in-login", "in-login")
-	if noFile.stdout != "login "+login+":"+excl+"\n" || noFile.reply.Gen != Generation(login+":"+excl) {
+	if noFile.stdout != "login "+login+":"+excl+"\n" || !strings.HasPrefix(noFile.reply.Gen, Generation(login+":"+excl)+".") ||
+		proto.ParsePolicy(noFile.reply.Policy).Level != "fallback" {
 		t.Fatalf("without a file: %+v", noFile)
 	}
 
@@ -690,14 +699,14 @@ func TestAgentShimsAndCheck(t *testing.T) {
 		}
 		return rep
 	}
-	if r := report(ModeShims); r.Exists || len(r.Shims) != 0 {
+	if r := report(ModeProbe); r.Exists || len(r.Shims) != 0 || r.Level != spawnconf.Fallback {
 		t.Fatalf("no file: %+v", r)
 	}
 	missing := filepath.Join(extra, "gone")
 	if err := os.WriteFile(cfg, []byte("include_path: ["+missing+"]\nshims: [nvim, rg, nvim]\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	r := report(ModeShims)
+	r := report(ModeProbe)
 	if len(r.Shims) != 2 || r.Shims[0].Path != filepath.Join(login, "nvim") || r.Shims[1].Path != "" ||
 		strings.Join(r.Shims[1].Checked, ":") != login+":"+missing {
 		t.Fatalf("shims: %+v", r.Shims)
@@ -709,7 +718,7 @@ func TestAgentShimsAndCheck(t *testing.T) {
 	if err := os.WriteFile(cfg, []byte("shims:\n  - nvim\n  - a/b\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if e := report(ModeShims); len(e.Errors) != 1 || !strings.HasPrefix(e.Errors[0], cfg+":3: ") || len(e.Shims) != 0 {
+	if e := report(ModeProbe); len(e.Errors) != 1 || !strings.HasPrefix(e.Errors[0], cfg+":3: ") || len(e.Shims) != 0 {
 		t.Fatalf("errors: %+v", e)
 	}
 }
