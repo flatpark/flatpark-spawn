@@ -40,11 +40,14 @@ What we promise in return:
   and it may have vulnerabilities, but we will never do anything
   deliberately malicious in this layer.
 
-Mechanically: the permission is granted by the app's manifest
-(`--talk-name=org.freedesktop.Flatpak`), which FlatPark reviews, and the
-user can take it away with
+Mechanically: the permission is `--talk-name=org.freedesktop.Flatpak`, granted
+by the app's manifest (which FlatPark reviews) or by the user, and the user
+can take it away with
 `flatpak override --user --no-talk-name=org.freedesktop.Flatpak <app-id>`.
-Without that permission the extension does nothing at all.
+Without that permission the extension does nothing at all. With it, you
+choose per app how much of its normal operation goes to the host (its
+[level](#levels)); but only taking the permission away is a security
+boundary.
 
 ## Using it in an app
 
@@ -89,25 +92,69 @@ library back (see [DESIGN.md](DESIGN.md), 否决的做法). For the commands tha
 matter, use [shims](#configuration-and-shims) instead.
 
 A command the app must keep running from its own sandbox even though the host
-has one of the same name goes in `FLATPARK_SPAWN_LOCAL`, set in the launcher:
+has one of the same name goes in `FLATPARK_SPAWN_LOCAL`, set in the launcher
+(the user's `local:` in config.yaml does the same; the two add up):
 
 ```sh
 export FLATPARK_SPAWN_LOCAL=python3:ssh
 ```
 
+## Levels
+
+Each app runs at one level, set in the host's
+[config.yaml](#configuration-and-shims) (`default:` for all apps,
+`apps.<id>.level` for one):
+
+| Level | What the app's normal operation runs on the host | What malicious code in the app can do |
+|---|---|---|
+| `off` | nothing: flatpark-spawn sets nothing up and refuses every request | run any command on the host as you, as long as the app still has the permission. For a real off, also take the permission away (`flatpak override --user --no-talk-name=org.freedesktop.Flatpak <app-id>`) |
+| `explicit` | only what is asked for explicitly: `flatpark-spawn CMD`, `host-spawn`, a terminal's host shell, and [shims](#configuration-and-shims) | run any command on the host as you |
+| `listed` | the above, and the commands listed under `forward` | run any command on the host as you |
+| `fallback` (the default) | what the sandbox lacks (`git`, `node`, `gh`), and what `forward` lists; the sandbox's own `sh`, `cat`, `python3` stay in the sandbox | run any command on the host as you |
+| `full` | everything the host has, the host's copy first, also for names the sandbox has too (0.2's behaviour) | run any command on the host as you |
+
+The levels from `explicit` to `full` limit what the app's ordinary work
+puts on the host, for instance whether a `git status` the app runs on a
+project it just opened runs that project's hooks on the host or in the
+sandbox. They do not stop code in the app that wants to reach the host:
+with `--talk-name=org.freedesktop.Flatpak` it can call the session helper
+itself. Only `off` together with removing the permission is a boundary.
+
+0.2 had only `full`. An app without its own entry now runs at `fallback`;
+set `default: full` to keep 0.2's behaviour.
+
 ## What runs where
 
-| The app runs | Where |
-|---|---|
-| a bare name the host has (`git`, `node`, `cat`) | the host, found in the login-shell PATH of the command's working directory (so a project's mise/asdf pins apply); also when the sandbox has the same name |
-| a bare name only the sandbox has (`/app/bin/tool`) | the sandbox |
-| a bare name nobody has | fails with ENOENT / 127, exactly as without flatpark-spawn |
-| a command whose arguments or working directory are sandbox-only paths (`cat /app/x`, `sh -c 'cat /tmp/x'`) | the sandbox, if it has the command |
-| a name in `FLATPARK_SPAWN_LOCAL` | the sandbox |
-| an absolute path that exists in the sandbox (`/usr/bin/python3`) | the sandbox |
-| an absolute path missing in the sandbox (`/usr/bin/nvim`, `/usr/bin/docker`, `~/.local/bin/x`) | the host, as given; missing there too: ENOENT message and exit 127 |
-| an absolute path missing in the sandbox under a location the host does not have (`/app/x`, `/run/host/x`, a private `/tmp/x`) | the sandbox (ENOENT) |
-| a shim (`nvim` with `shims: [nvim]`), from any process, with or without the library | by name, as above: the host, unless `FLATPARK_SPAWN_LOCAL` or sandbox-only arguments keep it here; the host lacking it, the sandbox's own copy |
+| The app runs | `off` | `explicit` | `listed` | `fallback` | `full` |
+|---|---|---|---|---|---|
+| a bare name the sandbox has too (`cat`, `sh`) | sandbox | sandbox | host if under `forward` | sandbox; host if under `forward` | host |
+| a bare name only the host has (`git`, `node`), by exec or through bash's `command not found` | sandbox (not found) | sandbox (not found) | host if under `forward` | host | host |
+| an absolute path missing in the sandbox (`/usr/bin/nvim`, `~/.local/bin/x`) | sandbox (ENOENT) | sandbox (ENOENT) | host if the path, or its basename, is under `forward` | host | host |
+| a shim (`nvim` with `shims: [nvim]`), from any process, with or without the library | not made | host | host | host | host |
+| `flatpark-spawn CMD`, `host-spawn` | refused | host | host | host | host |
+
+Wherever the table says host:
+
+- a bare name is found in the login-shell PATH of the command's working
+  directory (so a project's mise/asdf pins apply) and `include_path`; when
+  the host does not have it after all, the sandbox's own copy runs, and
+  with neither it fails with ENOENT / 127, exactly as without
+  flatpark-spawn;
+- a command whose arguments or working directory are sandbox-only paths
+  (`cat /app/x`, `sh -c 'cat /tmp/x'`) stays in the sandbox, if the sandbox
+  has it;
+- names under `local` (and in `FLATPARK_SPAWN_LOCAL`) stay in the sandbox,
+  also when `forward` lists them;
+- an absolute path missing there too gives an ENOENT message and exit 127.
+
+At every level:
+
+- an absolute path that exists in the sandbox (`/usr/bin/python3`) runs
+  there;
+- an absolute path missing in the sandbox under a location the host does
+  not have (`/app/x`, `/run/host/x`, a private `/tmp/x`) stays there
+  (ENOENT);
+- a relative path (`./x`) runs in the sandbox.
 
 Sandbox-only paths in arguments and the working directory: `/app`, `/usr`,
 `/bin`, `/sbin`, `/lib*`, `/tmp` and `/var/tmp` (unless the app has
@@ -123,9 +170,13 @@ put together, are in [DESIGN.md](DESIGN.md).
 The host's `~/.config/flatpark-spawn/config.yaml` (`$XDG_CONFIG_HOME`), if it
 exists, applies to every app that uses flatpark-spawn. Only the host side
 reads it, so the app needs no access to your home directory. Without the
-file everything works as described above.
+file every app runs at level `fallback` with nothing listed.
 
 ```yaml
+# The level of an app without an entry below (off, explicit, listed,
+# fallback, full); fallback when not set.
+default: fallback
+
 # Where to look for the commands apps run. First the login shell's PATH
 # (what your terminal has, project pins from mise/asdf included), then
 # include_path. exclude_path is skipped, also when the login PATH has it.
@@ -141,16 +192,39 @@ exclude_path:
 shims:
   - nvim
   - rg
+
+# Names that always stay in the sandbox, for every app.
+local: []
+
+# Per app: its level and lists. forward: names (or absolute host paths)
+# that always go to the host; local and shims are added to the global
+# lists, and -name removes a global entry for this app.
+apps:
+  com.visualstudio.code:
+    level: listed
+    forward: [git, gh, mise]
+    shims: [rg, -nvim]
+    local: [python3]
+  com.example.Terminal:
+    level: explicit
 ```
 
+- `apps.<id>` takes only `level`, `forward`, `local` and `shims`;
+  `include_path`, `exclude_path` and `use_login_shell_path` are for all
+  apps. `local` wins over `forward`. `forward` is ignored at `explicit`
+  (`check` warns).
 - `include_path`, `exclude_path`: absolute paths or `~/...`.
 - A bare command name is run only if it is found in the search path: the
   login PATH (unless `use_login_shell_path: false`), then `include_path`,
   minus `exclude_path`. The command gets that search path as its `PATH`.
 - An absolute path (`/usr/bin/nvim`) needs no `include_path`. Under an
   `exclude_path` directory it is treated as missing on the host.
-- A changed file applies to running apps at their next lookup on the host.
-  An answer already cached is used for up to 30 s.
+- A changed file applies to running apps at their next request to the
+  host (a lookup, a forwarded command, `flatpark-spawn CMD`), without a
+  restart: a wider level or list from then on; for a narrower one, a
+  command the app ran in the 30 s before may still be started on the host
+  directly until that request. Restarting the app applies it at once.
+  Switching between `off` and another level needs a restart.
 - Shims are made when the app starts, only for the names found in the
   search path (looked up in the directory the app was started in). Restart
   the app after adding one. A name that is not found gets no shim, and the
@@ -159,7 +233,10 @@ shims:
   where](#what-runs-where), like the library.
 - A mistake in the file (an unknown key, a wrong type, a YAML error) makes
   flatpark-spawn ignore the whole file and print a warning. Commands then
-  run as without the file. Find the problem with:
+  run as without the file (level `fallback`), except when the file has
+  `apps:` or `default:`: then every app runs at `explicit` until it is
+  fixed, so that a typo cannot widen what you narrowed. Find the problem
+  with:
 
 ```
 $ flatpark-spawn check
@@ -177,9 +254,15 @@ shims
 ```
 
 Run it on the host, or in an app (`/app/lib/flatpark-spawn/bin/flatpark-spawn
-check`), where it also shows the app's current shims. It exits 1 when
-something is marked ✗ or the file has an error. `flatpark-spawn -- check`
-runs a host command named `check`.
+check`), where it also shows the app's level and its current shims. It
+exits 1 when something is marked ✗ or the file has an error.
+`flatpark-spawn -- check` runs a host command named `check`.
+
+For each app, the host side also records what it found for the app's shims
+and `forward` names, its level and any error in the file, in
+`~/.local/state/flatpark-spawn/status/<app-id>.json` (`$XDG_STATE_HOME`),
+when the app starts and after the file changes. The FlatPark manager reads
+it. It never records which commands ran.
 
 **vscode-neovim.** The extension runs in VS Code's extension host, which
 has no preload library. It looks for `nvim` on disk before running it, so
@@ -195,7 +278,9 @@ Leave `vscode-neovim.neovimExecutablePaths.linux` unset (or set it to
 `nvim`). An absolute path such as `/usr/bin/nvim` does not work there: the
 extension host has no library to send it to the host.
 
-To switch flatpark-spawn off for one app, remove its permission:
+To switch flatpark-spawn off for one app, remove its permission (and, if
+you like, set its level to `off`, which records the intent but cannot take
+the permission away):
 
 ```sh
 flatpak override --user --no-talk-name=org.freedesktop.Flatpak <app-id>
@@ -228,6 +313,18 @@ terminal configurations such as VS Code's `"path": "host-spawn"` keep working.
 
 ## Known limits
 
+- Levels other than `off` are no security boundary (see [Levels](#levels)):
+  they narrow what the app's normal operation does on the host, not what
+  code in an app with the permission can do.
+- The level is enforced by the host side and cached in the app's runtime
+  directory. A narrower level takes effect at the app's next request to the
+  host; until then a command it ran in the last 30 s can still start on the
+  host directly. Restart the app to apply it at once. `off` and back needs
+  a restart.
+- At `explicit` and `listed`, bash's fallback for a command the sandbox
+  lacks prints `sh: NAME: command not found` (127) itself, in English.
+- Sockets of a family the sandbox refuses (AF_VSOCK) are created on the
+  host from level `listed` up.
 - Statically linked callers (Go programs, musl Rust such as Codex) are not
   seen by `LD_PRELOAD`; what they run through `sh -c` or another dynamic
   program still is.
@@ -245,7 +342,8 @@ terminal configurations such as VS Code's `"path": "host-spawn"` keep working.
 - Shims are made when the app starts: a newly configured shim appears
   after a restart, and a tool only a project directory has (mise, direnv)
   gets none unless the app was started there. Each app start costs one
-  more trip to the host (about 10 ms) to make them.
+  trip to the host (about 10 ms) that asks for the permission, the level
+  and the shims at once.
 - An absolute path missing in the sandbox and on the host alike
   (`/usr/bin/nope`) has already been handed to the host when that turns out:
   the caller sees `No such file or directory` and exit 127 (a shell reports
@@ -278,19 +376,28 @@ make e2e        # see below
 
 `make e2e` builds the payload, the extension and two test apps
 (freedesktop 26.08 and GNOME 51), installs them from a temporary local
-remote with the payload served by a local HTTP server, runs the matrix and
-the timings in both, and removes everything it added. It builds under ids
+remote with the payload served by a local HTTP server, runs the matrix (at
+level `full`), the checks of every level (`tests/e2e/levels.sh`) and the
+timings in both, and removes everything it added. It builds under ids
 of its own (`org.flatpark.SpawnE2E*`, remote `flatpark-spawn-e2e-run`), so
 an installed `org.flatpark.Spawn` and the apps using it are not touched. It needs flatpak,
 `org.flatpak.Builder`, the two runtimes with their SDKs, python3 and
 `script(1)`, and installs the Electron BaseApp for the run if it is missing.
-The agent reads a config.yaml of the run's own
-(`FLATPARK_SPAWN_CONFIG`, set in the test apps), never
-`~/.config/flatpark-spawn`. `E2E_KEEP=1 make e2e` leaves the test setup installed;
+The agent reads a config.yaml of the run's own and writes status files to a
+directory of the run's own (`FLATPARK_SPAWN_CONFIG`, `FLATPARK_SPAWN_STATE`,
+set in the test apps), never `~/.config/flatpark-spawn` or
+`~/.local/state`. `E2E_KEEP=1 make e2e` leaves the test setup installed;
 `tests/e2e/run.sh --clean` removes it.
 
 Names (`flatpark-spawn`, `FLATPARK_SPAWN_*`, the mount point, ...) are
-defined once, in `names.mk`; `make gen` regenerates `internal/names`.
+defined once, in `names.mk`; `make gen` regenerates `internal/names` and
+`spawnconf/names.go`.
+
+The configuration's schema, the per-app policy (`Resolve`), the routing
+rules (`Route`, the same as the library's, tested against it) and the
+status file are a public Go package,
+`github.com/flatpark/flatpark-spawn/spawnconf` (pure Go, no cgo), for the
+FlatPark manager and other tools.
 
 Releases: pushing a `v*` tag builds the x86_64 and aarch64 tarballs and
 publishes them with their sha256 and sizes, which
