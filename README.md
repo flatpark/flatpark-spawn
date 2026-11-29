@@ -162,7 +162,10 @@ flatpark-spawn check com.visualstudio.code
   permission no longer matches their level.
 - It prints what changed and when the app follows: a wider setting at its
   next request to the host; a narrower one within about 30 s (restart the
-  app to apply it at once); `off` and back, and shims, after a restart.
+  app to apply it at once); `off` and back, shims, and a move up from
+  `explicit` after a restart (at `explicit` the app asks the host only
+  through shims and explicit calls, so a wider level would otherwise wait
+  for the next of those).
 - Inside an app, `set` refuses (exit 2): run it on the host, or use the
   FlatPark manager.
 

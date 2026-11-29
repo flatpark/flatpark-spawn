@@ -10,7 +10,12 @@ import "slices"
 //     ran in the last 30 s may still be started on the host directly from
 //     the sandbox's cache; restarting the app applies it at once;
 //   - off and back, and shims: only when the app starts again (the
-//     permission, the preload library and the shims are set up then).
+//     permission, the preload library and the shims are set up then);
+//   - from explicit up to listed, fallback or full: at explicit nothing
+//     the app runs by itself asks the host (the preload library does not
+//     intercept, bash's fallback asks only by the cached policy), so the
+//     wider level arrives with the next shim or explicit call; a restart
+//     applies it for sure.
 type Effect struct {
 	AppID         string
 	Before, After Effective
@@ -24,6 +29,9 @@ type Effect struct {
 	SwitchedOn, SwitchedOff bool
 	// ShimsChanged: the app's shims differ.
 	ShimsChanged bool
+	// FromExplicit: from explicit to a level that forwards by itself
+	// (listed and up); see above.
+	FromExplicit bool
 }
 
 // Compare is the Effect of going from before to after for appID.
@@ -52,12 +60,15 @@ func Compare(before, after Config, appID string) Effect {
 		}
 	}
 	e.ShimsChanged = gained(b.Shims, a.Shims) || gained(a.Shims, b.Shims)
+	e.FromExplicit = b.Level == Explicit && a.Level.Intercepts()
 	e.Changed = e.Wider || e.Narrower || e.ShimsChanged
 	return e
 }
 
 // Restart: the app follows the change only once it starts again.
-func (e Effect) Restart() bool { return e.SwitchedOn || e.SwitchedOff || e.ShimsChanged }
+func (e Effect) Restart() bool {
+	return e.SwitchedOn || e.SwitchedOff || e.ShimsChanged || e.FromExplicit
+}
 
 // Notes say, in English, when the app follows the change (for
 // `flatpark-spawn set`; the manager words its own).
@@ -71,6 +82,8 @@ func (e Effect) Notes() []string {
 		out = append(out, "switched on: restart the app (it also needs --talk-name=org.freedesktop.Flatpak)")
 	case e.SwitchedOff:
 		out = append(out, "switched off: the host refuses the app's requests from now on; restart the app to unload flatpark-spawn")
+	case e.FromExplicit:
+		out = append(out, "wider, from explicit: at explicit the app does not ask the host by itself, so it follows at its next shim or explicit call; restart the app to apply it")
 	case e.Narrower:
 		out = append(out, "narrower: applies at the app's next request to the host, within about 30 s; restart the app to apply it at once")
 	case e.Wider:

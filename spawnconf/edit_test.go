@@ -522,17 +522,27 @@ func TestEffect(t *testing.T) {
 			t.Fatal("Before")
 		}
 		e := res.Effect(tc.app)
-		flags := func(e Effect) [6]bool {
-			return [6]bool{e.Changed, e.Wider, e.Narrower, e.SwitchedOn, e.SwitchedOff, e.ShimsChanged}
+		flags := func(e Effect) [7]bool {
+			return [7]bool{e.Changed, e.Wider, e.Narrower, e.SwitchedOn, e.SwitchedOff, e.ShimsChanged, e.FromExplicit}
 		}
 		if got := flags(e); got != flags(tc.want) {
-			t.Errorf("%s: got %v want %v (changed wider narrower on off shims)", tc.name, got, flags(tc.want))
+			t.Errorf("%s: got %v want %v (changed wider narrower on off shims explicit)", tc.name, got, flags(tc.want))
 		}
 		if len(e.Notes()) == 0 {
 			t.Errorf("%s: no notes", tc.name)
 		}
 	}
-	e := Compare(Config{Default: Off}, Default(), appX)
+	// From explicit: Restart, and the note says why.
+	e := Compare(Config{Default: Explicit}, Config{Default: Listed}, appX)
+	if !e.Restart() || !e.Wider || !strings.Contains(e.Notes()[0], "from explicit") || !strings.Contains(e.Notes()[0], "restart") {
+		t.Errorf("from explicit: %+v %v", e, e.Notes())
+	}
+	// Explicit to off is not FromExplicit; listed to full is not either.
+	if Compare(Config{Default: Explicit}, Config{Default: Off}, appX).FromExplicit ||
+		Compare(Config{Default: Listed}, Config{Default: Full}, appX).Restart() {
+		t.Error("FromExplicit too wide")
+	}
+	e = Compare(Config{Default: Off}, Default(), appX)
 	if !e.SwitchedOn || !e.Restart() || !strings.Contains(e.Notes()[0], "restart") {
 		t.Errorf("on: %+v %v", e, e.Notes())
 	}
