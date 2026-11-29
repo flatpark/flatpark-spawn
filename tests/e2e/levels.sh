@@ -450,8 +450,10 @@ rc=$?
 if [ "$rc" = 2 ] && [ ! -s "$T/out" ] &&
     grep -qF "  flatpak override --user --talk-name=org.freedesktop.Flatpak $APP" "$T/err" &&
     grep -qF "  flatpak run --talk-name=org.freedesktop.Flatpak --command=flatpark-spawn $APP set $TARGET level=full" "$T/err" &&
+    awk '/^  flatpak run /{r=NR} /^  flatpak override /{o=NR} END{exit !(r && o && r < o)}' "$T/err" &&
+    grep -qF "(that also switches flatpark-spawn on for $APP from then on" "$T/err" &&
     [ "$(cksum <"$CFG")" = "$sum" ] && [ "$(cksum <"$OVR" 2>&1)" = "$osum" ]; then
-    ok "set without the talk-name: exit 2 with the override (or flatpak run --talk-name) to use; nothing written"
+    ok "set without the talk-name: exit 2, first flatpak run --talk-name for one run, then the override and what it also does; nothing written"
 else
     bad "set without the talk-name" "exit $rc" "stdout: $(head -c 300 "$T/out")" "stderr: $(head -c 600 "$T/err")"
 fi

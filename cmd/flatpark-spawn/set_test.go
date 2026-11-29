@@ -331,14 +331,18 @@ func TestSetInSandboxNoHost(t *testing.T) {
 	t.Setenv("FLATPAK_ID", "com.example.Me")
 	var out, errb bytes.Buffer
 	code := runSet([]string{"com.example.App", "level=full", "forward+=it's"}, &out, &errb)
-	for _, s := range []string{
-		"flatpark-spawn: set: cannot reach the host from com.example.Me: ",
-		"\n  flatpak override --user --talk-name=org.freedesktop.Flatpak com.example.Me\n",
-		"\n  flatpak run --talk-name=org.freedesktop.Flatpak --command=flatpark-spawn com.example.Me set com.example.App level=full 'forward+=it'\\''s'\n",
-	} {
-		if !strings.Contains(errb.String(), s) {
-			t.Errorf("missing %q in\n%s", s, errb.String())
-		}
+	if !strings.HasPrefix(errb.String(), "flatpark-spawn: set: cannot reach the host from com.example.Me: ") {
+		t.Errorf("first line: %s", errb.String())
+	}
+	// The one-off way first, the override second with what it also does.
+	want := "It runs on the host, which needs this app to have --talk-name=org.freedesktop.Flatpak. Give it that for this one run:\n" +
+		"  flatpak run --talk-name=org.freedesktop.Flatpak --command=flatpark-spawn com.example.Me set com.example.App level=full 'forward+=it'\\''s'\n" +
+		"or for good, on the host, and run this again:\n" +
+		"  flatpak override --user --talk-name=org.freedesktop.Flatpak com.example.Me\n" +
+		"(that also switches flatpark-spawn on for com.example.Me from then on, at its level: default: unless it has its own)\n" +
+		"(The FlatPark manager does the same without a terminal.)\n"
+	if !strings.HasSuffix(errb.String(), want) {
+		t.Errorf("got\n%s\nwant the end\n%s", errb.String(), want)
 	}
 	if code != 2 || out.Len() != 0 {
 		t.Errorf("exit %d, stdout %q", code, out.String())
