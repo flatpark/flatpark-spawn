@@ -121,7 +121,12 @@ func checkText(k Kind) string {
 	}
 	return fmt.Sprintf(`
 %[1]s check   checks the host's configuration (~/.config/%[1]s/config.yaml)
-                       and the shims; %[1]s -- check runs a host command "check".
+                       and the shims.
+%[1]s check APP-ID   that app's level, lists, permission and status (on the host).
+%[1]s set APP-ID|--default KEY=VALUE...
+                       changes config.yaml, keeping its comments (on the host;
+                       %[1]s set --help).
+%[1]s -- check (or -- set) runs a host command of that name.
 `, names.Name)
 }
 
