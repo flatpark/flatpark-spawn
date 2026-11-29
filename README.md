@@ -123,6 +123,56 @@ itself. Only `off` together with removing the permission is a boundary.
 0.2 had only `full`. An app without its own entry now runs at `fallback`;
 set `default: full` to keep 0.2's behaviour.
 
+### Changing levels: `flatpark-spawn set` and `check APP-ID`
+
+The FlatPark manager does this in its window. On the command line, run
+the extension's binary on the host (once, a link to it in your PATH; use
+`/var/lib/flatpak` for a system installation, `aarch64` on ARM):
+
+```sh
+ln -s ~/.local/share/flatpak/runtime/org.flatpark.Spawn/x86_64/1/active/files/bin/flatpark-spawn ~/.local/bin/
+```
+
+```
+flatpark-spawn set com.visualstudio.code level=listed forward+=git forward+=gh
+flatpark-spawn set com.visualstudio.code shims-=nvim local+=python3
+flatpark-spawn set com.visualstudio.code level=default   # follow default: again
+flatpark-spawn set --default level=explicit
+flatpark-spawn check com.visualstudio.code
+```
+
+- `level=LEVEL`; `level=default` removes the app's own level.
+  `forward+=NAME` / `forward-=NAME` (per app only), `local+=` / `local-=`,
+  `shims+=` / `shims-=`; one name per argument, as many arguments as you
+  like, applied together or not at all.
+- For an app, `local` and `shims` add to the global lists: removing a name
+  the app inherits writes `-NAME` in its own list, adding it back removes
+  the `-NAME`. A list that becomes empty is removed, and so is an app entry
+  with nothing left in it.
+- It edits config.yaml in place: your comments, the order of the keys and
+  the layout of everything else stay as they are (new keys go after their
+  siblings, new lists as `[a, b]`). It does not touch a file with an error
+  (fix it first; `flatpark-spawn check` shows it), and writes the file
+  atomically.
+- Setting an app's level also sets its permission, with
+  `flatpak override --user`: `off` removes
+  `--talk-name=org.freedesktop.Flatpak`, any other level grants it (if the
+  app does not have it already). Lists alone do not touch permissions.
+  `set --default` changes no permission; it lists the installed apps whose
+  permission no longer matches their level.
+- It prints what changed and when the app follows: a wider setting at its
+  next request to the host; a narrower one within about 30 s (restart the
+  app to apply it at once); `off` and back, and shims, after a restart.
+- Inside an app, `set` refuses (exit 2): run it on the host, or use the
+  FlatPark manager.
+
+`flatpark-spawn check APP-ID`, on the host, shows the app's level and
+where it comes from (`apps.<id>.level` or `default:`), its lists with what
+is inherited from the global ones, whether its permission matches the
+level, and the host side's [status file](#configuration-and-shims): what
+it found on the host for each `forward` and shim name. It exits 1 when
+something is marked ✗.
+
 ## What runs where
 
 | The app runs | `off` | `explicit` | `listed` | `fallback` | `full` |
@@ -278,11 +328,12 @@ Leave `vscode-neovim.neovimExecutablePaths.linux` unset (or set it to
 `nvim`). An absolute path such as `/usr/bin/nvim` does not work there: the
 extension host has no library to send it to the host.
 
-To switch flatpark-spawn off for one app, remove its permission (and, if
-you like, set its level to `off`, which records the intent but cannot take
-the permission away):
+To switch flatpark-spawn off for one app, set its level to `off`, which
+also removes its permission:
 
 ```sh
+flatpark-spawn set <app-id> level=off
+# without flatpark-spawn on the host, the permission alone:
 flatpak override --user --no-talk-name=org.freedesktop.Flatpak <app-id>
 ```
 
@@ -373,6 +424,12 @@ make test       # Go unit tests, including the C routing rules through cgo
 make payload    # .build/dist/flatpark-spawn-<version>-<arch>.tar.gz
 make e2e        # see below
 ```
+
+The tests of `flatpark-spawn set` run it with a temporary `HOME`, XDG
+directories and Flatpak installation (`FLATPAK_USER_DIR`,
+`FLATPAK_SYSTEM_DIR`, `FLATPAK_CONFIG_DIR`), calling `/usr/bin/flatpak` or
+a fake one through `FLATPARK_SPAWN_FLATPAK`: your config.yaml and
+overrides are never touched.
 
 `make e2e` builds the payload, the extension and two test apps
 (freedesktop 26.08 and GNOME 51), installs them from a temporary local

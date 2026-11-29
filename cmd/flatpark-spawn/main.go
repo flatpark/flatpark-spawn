@@ -2,7 +2,7 @@
 //
 // It is four programs in one static binary:
 //   - the user-facing command (and host-spawn's, by basename; see internal/cli),
-//     with `flatpark-spawn check`;
+//     with `flatpark-spawn check [APP-ID]` and `flatpark-spawn set` (set.go);
 //   - a shim, when run through a link in the app's shim directory (runShim);
 //   - the sandbox end of libflatpark-spawn.so's forwarding (internal modes,
 //     names.Mode*), never PTY, never interactive;
@@ -55,8 +55,18 @@ func main() {
 			os.Exit(socketHelper(os.Args[2:]))
 		}
 	}
-	if len(os.Args) == 2 && os.Args[1] == "check" && cli.KindOf(os.Args[0]) == cli.Ours {
-		os.Exit(check())
+	// Subcommands, under our own name only. `check` alone or with an app
+	// id, and `set`: a host command of either name runs with
+	// `flatpark-spawn -- check ...`.
+	if len(os.Args) >= 2 && cli.KindOf(os.Args[0]) == cli.Ours {
+		switch {
+		case os.Args[1] == "check" && len(os.Args) == 2:
+			os.Exit(check())
+		case os.Args[1] == "check" && len(os.Args) == 3 && spawnconf.ValidAppID(os.Args[2]):
+			os.Exit(checkApp(os.Args[2], os.Stdout, os.Stderr))
+		case os.Args[1] == "set":
+			os.Exit(runSet(os.Args[2:], os.Stdout, os.Stderr))
+		}
 	}
 	os.Exit(runCLI(os.Args))
 }
