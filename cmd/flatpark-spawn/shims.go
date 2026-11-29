@@ -12,10 +12,10 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/flatpark/flatpark-spawn/internal/agent"
-	"github.com/flatpark/flatpark-spawn/internal/config"
 	"github.com/flatpark/flatpark-spawn/internal/names"
 	"github.com/flatpark/flatpark-spawn/internal/proto"
 	"github.com/flatpark/flatpark-spawn/internal/sandbox"
+	"github.com/flatpark/flatpark-spawn/spawnconf"
 )
 
 // shimsTimeout bounds making the shims at app start: past it the app
@@ -125,7 +125,7 @@ func runShim(name string, args []string) int {
 	if listed(os.Getenv(names.Env("LOCAL")), name) {
 		return local()
 	}
-	if sandbox.ArgsPrivate(cwd(), args, sandbox.TmpShared("/.flatpak-info")) {
+	if spawnconf.ArgsPrivate(cwd(), args, sandbox.TmpShared("/.flatpak-info")) {
 		if _, ok := sandbox.LocalPath(name); ok {
 			return local()
 		}
@@ -143,9 +143,9 @@ func runShim(name string, args []string) int {
 // askReport runs the agent in mode (shims or check) for the current
 // directory and returns its report, within timeout. The host side's stdin
 // and stdout are /dev/null; its stderr is ours.
-func askReport(mode string, timeout time.Duration) (config.Report, error) {
+func askReport(mode string, timeout time.Duration) (spawnconf.Report, error) {
 	type result struct {
-		rep config.Report
+		rep spawnconf.Report
 		err error
 	}
 	done := make(chan result, 1)
@@ -171,7 +171,7 @@ func askReport(mode string, timeout time.Duration) (config.Report, error) {
 		case err != nil:
 			done <- result{err: err}
 		case reply.Kind == proto.Report:
-			rep, err := config.DecodeReport(reply.Msg)
+			rep, err := spawnconf.DecodeReport(reply.Msg)
 			done <- result{rep, err}
 		case reply.Kind == proto.Fail:
 			done <- result{err: errors.New(reply.Msg)}
@@ -188,7 +188,7 @@ func askReport(mode string, timeout time.Duration) (config.Report, error) {
 			running.Close() // HostCommand ends the host side with the connection
 		default:
 		}
-		return config.Report{}, fmt.Errorf("no answer from the host within %v", timeout)
+		return spawnconf.Report{}, fmt.Errorf("no answer from the host within %v", timeout)
 	}
 }
 
@@ -239,14 +239,14 @@ func check() int {
 			errorf("check: %v", err)
 			return 1
 		}
-		sb := &config.Sandbox{Dir: sandbox.ShimDir()}
+		sb := &spawnconf.AppShims{Dir: sandbox.ShimDir()}
 		sb.Names, sb.Missing = sandbox.ShimNames(sb.Dir)
 		sb.Missing = !sb.Missing
-		return config.Render(os.Stdout, rep, home, sb)
+		return spawnconf.Render(os.Stdout, rep, home, sb)
 	}
-	file := config.Path(os.Getenv)
-	cfg, exists, loadErr := config.Load(file, home)
+	file := spawnconf.Path(os.Getenv)
+	cfg, exists, loadErr := spawnconf.Load(file, home)
 	dir := cwd()
 	s := &agent.Search{LP: agent.NewLoginPath(os.Getenv, agent.CacheDir(os.Getenv), dir), Cfg: cfg}
-	return config.Render(os.Stdout, s.Report(file, exists, loadErr), home, nil)
+	return spawnconf.Render(os.Stdout, s.Report(file, exists, loadErr), home, nil)
 }

@@ -13,9 +13,9 @@ import (
 
 	"golang.org/x/sys/unix"
 
-	"github.com/flatpark/flatpark-spawn/internal/config"
 	"github.com/flatpark/flatpark-spawn/internal/names"
 	"github.com/flatpark/flatpark-spawn/internal/proto"
+	"github.com/flatpark/flatpark-spawn/spawnconf"
 )
 
 // Host fds set up by the sandbox side through HostCommand's fd map.
@@ -80,7 +80,7 @@ func Run(args []string) int {
 	}
 	mode, args := args[0], args[1:]
 	ctty := false
-	cfgFile := config.Path(os.Getenv)
+	cfgFile := spawnconf.Path(os.Getenv)
 	for len(args) > 0 {
 		if args[0] == CttyArg {
 			ctty, args = true, args[1:]
@@ -105,7 +105,7 @@ func Run(args []string) int {
 		return fail("agent: %s needs a working directory", mode)
 	}
 	cwd := args[0]
-	cfg, exists, loadErr := config.Load(cfgFile, os.Getenv("HOME"))
+	cfg, exists, loadErr := spawnconf.Load(cfgFile, os.Getenv("HOME"))
 	if mode == ModeShims || mode == ModeCheck {
 		// The report carries the errors; no warning of our own.
 		if st, err := os.Stat(cwd); err != nil || !st.IsDir() {
@@ -116,16 +116,16 @@ func Run(args []string) int {
 		fmt.Fprintf(os.Stderr, "%s: %v; ignoring the configuration (see %s check)\n", names.Name, loadErr, names.Name)
 	}
 	lp := NewLoginPath(os.Getenv, CacheDir(os.Getenv), cwd)
-	s := &Search{LP: lp, Cfg: cfg, FP: config.Fingerprint(cfgFile)}
+	s := &Search{LP: lp, Cfg: cfg, FP: spawnconf.Fingerprint(cfgFile)}
 	switch mode {
 	case ModeShims, ModeCheck:
 		if len(args) != 1 {
 			return fail("agent: %s needs cwd", mode)
 		}
-		var r config.Report
+		var r spawnconf.Report
 		if mode == ModeShims && loadErr == nil && len(cfg.Shims) == 0 {
 			// Nothing to make: answer at once, no login shell.
-			r = config.Report{File: cfgFile, Exists: exists, UseLogin: cfg.UseLoginShellPath, Cwd: cwd}
+			r = spawnconf.Report{File: cfgFile, Exists: exists, UseLogin: cfg.UseLoginShellPath, Cwd: cwd}
 		} else {
 			r = s.Report(cfgFile, exists, loadErr)
 		}

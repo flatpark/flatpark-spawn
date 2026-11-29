@@ -6,17 +6,17 @@ import (
 	"path/filepath"
 	"time"
 
-	"github.com/flatpark/flatpark-spawn/internal/config"
+	"github.com/flatpark/flatpark-spawn/spawnconf"
 )
 
 // Search is where the agent looks for commands: the login PATH of the
 // command's directory (LoginPath) combined with the configuration
-// (config.Config.Effective). It is the one place both are put together:
+// (spawnconf.Config.Effective). It is the one place both are put together:
 // lookups, the PATH a command runs with, shims and `check` all use it.
 type Search struct {
 	LP  *LoginPath
-	Cfg config.Config
-	// FP is config.Fingerprint of the configuration file ("" without one),
+	Cfg spawnconf.Config
+	// FP is spawnconf.Fingerprint of the configuration file ("" without one),
 	// part of every generation: a changed file empties the sandbox's
 	// caches at the next answer.
 	FP string
@@ -35,7 +35,7 @@ func (s *Search) login() (path string, at time.Time, refreshed bool) {
 // nothing is cached.
 func (s *Search) Path() string {
 	p, _, _ := s.login()
-	return s.Cfg.Effective(p)
+	return s.Cfg.SearchPath(p)
 }
 
 // Resolve finds name. A miss refreshes the login PATH once, as
@@ -43,12 +43,12 @@ func (s *Search) Path() string {
 // whether it was found.
 func (s *Search) Resolve(name string) (string, string, bool) {
 	login, at, refreshed := s.login()
-	path := s.Cfg.Effective(login)
+	path := s.Cfg.SearchPath(login)
 	if full, ok := LookPath(name, path); ok {
 		return full, path, true
 	}
 	if !refreshed && s.LP.Now().Sub(at) >= RefreshMin {
-		path = s.Cfg.Effective(s.LP.Refresh())
+		path = s.Cfg.SearchPath(s.LP.Refresh())
 		if full, ok := LookPath(name, path); ok {
 			return full, path, true
 		}
@@ -68,10 +68,10 @@ func (s *Search) Gen(path string) string {
 // Report is what `check` shows and what makes the shims: the configuration
 // (or its errors), the search path in the search's directory, and where
 // each shim name resolves.
-func (s *Search) Report(file string, exists bool, loadErr error) config.Report {
-	r := config.Report{File: file, Exists: exists, Cwd: s.LP.Cwd, UseLogin: s.Cfg.UseLoginShellPath}
+func (s *Search) Report(file string, exists bool, loadErr error) spawnconf.Report {
+	r := spawnconf.Report{File: file, Exists: exists, Cwd: s.LP.Cwd, UseLogin: s.Cfg.UseLoginShellPath}
 	if loadErr != nil {
-		var ce *config.Error
+		var ce *spawnconf.Error
 		if errors.As(loadErr, &ce) {
 			for _, p := range ce.Problems {
 				r.Errors = append(r.Errors, ce.Format(p))
@@ -89,13 +89,13 @@ func (s *Search) Report(file string, exists bool, loadErr error) config.Report {
 	}
 	for _, d := range s.Cfg.IncludePath {
 		st, err := os.Stat(d)
-		r.Include = append(r.Include, config.Dir{Path: d, Exists: err == nil && st.IsDir()})
+		r.Include = append(r.Include, spawnconf.Dir{Path: d, Exists: err == nil && st.IsDir()})
 	}
 	r.Exclude = s.Cfg.ExcludePath
-	r.Effective = s.Cfg.Effective(login)
+	r.Effective = s.Cfg.SearchPath(login)
 	for _, name := range s.Cfg.Shims {
 		full, path, ok := s.Resolve(name)
-		sh := config.Shim{Name: name}
+		sh := spawnconf.Shim{Name: name}
 		if ok {
 			sh.Path = full
 		} else {

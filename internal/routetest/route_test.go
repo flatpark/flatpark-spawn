@@ -11,6 +11,7 @@ import (
 
 	"github.com/flatpark/flatpark-spawn/internal/agent"
 	"github.com/flatpark/flatpark-spawn/internal/sandbox"
+	"github.com/flatpark/flatpark-spawn/spawnconf"
 )
 
 // sandboxFS fakes the sandbox's PATH: /app/bin and /usr/bin stand-ins with
@@ -519,10 +520,10 @@ func TestPrivateRuleMatchesC(t *testing.T) {
 	}
 	for _, s := range corpus {
 		for _, shared := range []bool{false, true} {
-			if c, g := MentionsPrivate(s, shared), sandbox.MentionsPrivate(s, shared); c != g {
+			if c, g := MentionsPrivate(s, shared), spawnconf.MentionsPrivate(s, shared); c != g {
 				t.Fatalf("mentions %q (tmp shared %v): C %v, Go %v", s, shared, c, g)
 			}
-			if c, g := IsPrivate(s, shared), sandbox.IsPrivatePath(s, shared); c != g {
+			if c, g := IsPrivate(s, shared), spawnconf.IsPrivatePath(s, shared); c != g {
 				t.Fatalf("is private %q (tmp shared %v): C %v, Go %v", s, shared, c, g)
 			}
 		}
