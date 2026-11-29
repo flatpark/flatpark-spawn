@@ -15,6 +15,8 @@ static char host_names[8192];
 static int lookups;
 static const char *shim_dir;
 static const char *policy;
+/* ctx->buf, as the preload library's scratch block gives it. */
+static char path_buf[FPS_PATH_BUF];
 
 void rt_set_policy(const char *text) { policy = text; }
 
@@ -50,6 +52,7 @@ static struct fps_ctx make(const char *path, const char *local, const char *cach
     c.now = now;
     c.local_exists = fps_path_has;
     c.host_lookup = test_lookup;
+    c.buf = path_buf;
     return c;
 }
 

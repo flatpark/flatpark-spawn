@@ -10,18 +10,115 @@
  *
  * launch repolicy NEW PROG [ARGS...]: posix_spawnp PROG twice, then rename
  * NEW over $FLATPARK_SPAWN_CACHE/policy and posix_spawnp it once more: the
- * library must notice the new policy within the same process. */
+ * library must notice the new policy within the same process.
+ *
+ * Small stacks, each of SIZE bytes with an inaccessible page below it (a
+ * frame larger than the stack faults instead of writing over memory):
+ *   launch sig SIZE MODE PROG [ARGS...]      MODE's exec in a SIGUSR1
+ *                                            handler on a sigaltstack
+ *   launch sigfork SIZE MODE PROG [ARGS...]  the handler forks, the child
+ *                                            (still on that stack) execs
+ *   launch thread SIZE MODE PROG [ARGS...]   in a thread with that stack
+ * MODE: execve, execve0 (execve(PROG, [ARGS...]): ARGS[0] is argv[0]),
+ * execvp, execl, spawnp (posix_spawnp and waitpid). When the
+ * exec fails (or after spawnp) it prints "stack used: N of SIZE" to
+ * stderr: the bytes the call wrote, by the pattern painted beforehand. */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <pthread.h>
 #include <spawn.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <signal.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
 extern char **environ;
+
+/* What the handler or thread runs: set in main before. */
+static const char *small_mode;
+static char **small_child;
+static unsigned char *small_stack;
+static size_t small_size;
+static volatile int small_status = 111;
+
+static int status_code(int st);
+
+/* Async-signal-safe: it runs in a signal handler. */
+static void small_exec(void) {
+    char **c = small_child;
+    if (!strcmp(small_mode, "execve")) execve(c[0], c, environ);
+    else if (!strcmp(small_mode, "execve0")) execve(c[0], c + 1, environ);
+    else if (!strcmp(small_mode, "execvp")) execvp(c[0], c);
+    else if (!strcmp(small_mode, "execl")) execl(c[0], c[0], c[1], (char *)NULL);
+    else if (!strcmp(small_mode, "spawnp")) {
+        pid_t pid;
+        int st;
+        if (posix_spawnp(&pid, c[0], NULL, NULL, c, environ) == 0 && waitpid(pid, &st, 0) == pid)
+            small_status = status_code(st);
+    }
+}
+
+static void on_usr1(int sig) {
+    (void)sig;
+    small_exec();
+}
+
+static void on_usr1_fork(int sig) {
+    (void)sig;
+    pid_t pid = fork();
+    if (pid == 0) {
+        small_exec();
+        _exit(111);
+    }
+    int st;
+    if (pid > 0 && waitpid(pid, &st, 0) == pid) small_status = status_code(st);
+}
+
+static void *small_thread(void *arg) {
+    (void)arg;
+    small_exec();
+    return NULL;
+}
+
+/* SIZE bytes of stack, painted, above a PROT_NONE page. */
+static unsigned char *guarded(size_t size) {
+    size_t page = (size_t)sysconf(_SC_PAGESIZE);
+    unsigned char *m = mmap(NULL, size + page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (m == MAP_FAILED || mprotect(m, page, PROT_NONE) != 0) return NULL;
+    memset(m + page, 0xa5, size);
+    return m + page;
+}
+
+static int small_stacks(const char *how, char **argv) {
+    small_size = (size_t)atol(argv[0]);
+    small_mode = argv[1];
+    small_child = argv + 2;
+    if (!small_size || !small_child[0] || !(small_stack = guarded(small_size))) return 2;
+    if (!strcmp(how, "thread")) {
+        pthread_attr_t a;
+        pthread_t t;
+        pthread_attr_init(&a);
+        if (pthread_attr_setstack(&a, small_stack, small_size) != 0 ||
+            pthread_create(&t, &a, small_thread, NULL) != 0)
+            return 2;
+        pthread_join(t, NULL);
+    } else {
+        stack_t ss = {.ss_sp = small_stack, .ss_size = small_size, .ss_flags = 0};
+        struct sigaction sa;
+        memset(&sa, 0, sizeof(sa));
+        sa.sa_handler = !strcmp(how, "sigfork") ? on_usr1_fork : on_usr1;
+        sa.sa_flags = SA_ONSTACK;
+        if (sigaltstack(&ss, NULL) != 0 || sigaction(SIGUSR1, &sa, NULL) != 0) return 2;
+        raise(SIGUSR1);
+    }
+    size_t untouched = 0;
+    while (untouched < small_size && small_stack[untouched] == 0xa5) untouched++;
+    fprintf(stderr, "stack used: %zu of %zu\n", small_size - untouched, small_size);
+    return small_status;
+}
 
 static void *spin(void *arg) {
     (void)arg;
@@ -37,6 +134,10 @@ static int status_code(int st) { return WIFEXITED(st) ? WEXITSTATUS(st) : 128 + 
 int main(int argc, char **argv) {
     if (argc < 3) return 2;
     const char *mode = argv[1];
+    if (!strcmp(mode, "sig") || !strcmp(mode, "sigfork") || !strcmp(mode, "thread")) {
+        if (argc < 5) return 2;
+        return small_stacks(mode, argv + 2);
+    }
     if (!strcmp(mode, "repolicy")) {
         if (argc < 4) return 2;
         const char *cache = getenv("FLATPARK_SPAWN_CACHE");

@@ -35,7 +35,10 @@ static const char *const sandbox_only_prefixes[] = {
 /* Everything below runs on the exec path, also in the child of a fork in a
  * multithreaded process and in vfork children: no malloc, no stdio, no
  * locks; only the async-signal-safe string functions of POSIX.1-2008 TC2
- * and plain system calls (stat, access). See DESIGN.md "async-signal-safety". */
+ * and plain system calls (stat, access). See DESIGN.md "async-signal-safety".
+ * And little stack: no array larger than a few hundred bytes (paths are
+ * built in ctx->buf); internal/preloadtest's TestStackBound adds up the
+ * frames. */
 
 int fps_append(char *out, size_t cap, size_t *pos, const char *s, size_t n) {
     if (*pos >= cap || n >= cap - *pos) return -1;
@@ -160,8 +163,8 @@ int fps_in_shim_dir(const struct fps_ctx *ctx, const char *file) {
 }
 
 int fps_path_has(const struct fps_ctx *ctx, const char *name) {
-    if (!ctx->path || !fps_valid_name(name)) return 0;
-    char buf[4096];
+    if (!ctx->path || !ctx->buf || !fps_valid_name(name)) return 0;
+    char *buf = ctx->buf;
     const char *p = ctx->path;
     while (*p) {
         const char *end = strchr(p, ':');
@@ -169,9 +172,9 @@ int fps_path_has(const struct fps_ctx *ctx, const char *name) {
         if (len > 0 && p[0] == '/' && !is_shim_dir(ctx, p, len)) {
             size_t pos = 0;
             struct stat st;
-            if (fps_append(buf, sizeof(buf), &pos, p, len) == 0 &&
-                fps_append(buf, sizeof(buf), &pos, "/", 1) == 0 &&
-                fps_append(buf, sizeof(buf), &pos, name, strlen(name)) == 0 && stat(buf, &st) == 0 &&
+            if (fps_append(buf, FPS_PATH_BUF, &pos, p, len) == 0 &&
+                fps_append(buf, FPS_PATH_BUF, &pos, "/", 1) == 0 &&
+                fps_append(buf, FPS_PATH_BUF, &pos, name, strlen(name)) == 0 && stat(buf, &st) == 0 &&
                 S_ISREG(st.st_mode) && access(buf, X_OK) == 0)
                 return 1;
         }
@@ -191,13 +194,13 @@ static int cache_path(char *buf, size_t cap, const char *dir, const char *name) 
 }
 
 int fps_cache_state(const struct fps_ctx *ctx, const char *name, int local) {
-    if (!fps_valid_name(name)) return FPS_CACHE_UNKNOWN;
-    char buf[4096];
+    if (!fps_valid_name(name) || !ctx->buf) return FPS_CACHE_UNKNOWN;
+    char *buf = ctx->buf;
     struct stat st;
-    if (ctx->cache_host && cache_path(buf, sizeof(buf), ctx->cache_host, name) == 0 &&
+    if (ctx->cache_host && cache_path(buf, FPS_PATH_BUF, ctx->cache_host, name) == 0 &&
         stat(buf, &st) == 0)
         return FPS_CACHE_HOST;
-    if (ctx->cache_none && cache_path(buf, sizeof(buf), ctx->cache_none, name) == 0) {
+    if (ctx->cache_none && cache_path(buf, FPS_PATH_BUF, ctx->cache_none, name) == 0) {
         if (stat(buf, &st) == 0) {
             long long age = ctx->now - (long long)st.st_mtim.tv_sec;
             long long ttl = local ? FPS_NEG_TTL_LOCAL : FPS_NEG_TTL_MISSING;
