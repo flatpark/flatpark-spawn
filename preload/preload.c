@@ -18,6 +18,7 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <pthread.h>
 #include <signal.h>
 #include <spawn.h>
@@ -398,20 +399,111 @@ static int launch(const char *fwd_target, char *const argv[], char *const envp[]
     return rc;
 }
 
-/* No file actions: posix_spawn_file_actions_addopen copies the path with
- * malloc. The command points the host side's stdin and stdout at /dev/null
- * itself in this mode. */
-static int lookup_on_host(const struct fps_ctx *ctx, const char *name) {
-    (void)ctx;
-    char *argv[] = {(char *)FPS_NAME, (char *)FPS_MODE_LOOKUP, (char *)name, NULL};
+/* ---- waiting for the command ----
+ *
+ * A lookup (and a socket) waits for the command it started, which waits for
+ * the host: the session bus, the session helper, the agent. None of that
+ * may keep the app's exec waiting for long. The command gives up itself
+ * after FPS_ANSWER_TIMEOUT_MS (closing its bus connection ends the host
+ * side: HostCommand's watch-bus flag); here the wait for the command is
+ * bounded too, by FPS_HELPER_WAIT_MS, after which it is killed. A timeout
+ * is FPS_LOOKUP_ERROR: the exec goes on locally. */
+#ifndef SYS_pidfd_open
+#define SYS_pidfd_open 434
+#endif
+#ifndef P_PIDFD
+#define P_PIDFD 3
+#endif
+/* How long a killed command gets to be gone before it is left to whoever
+ * reaps this process's children (it may hang in the kernel, on a stuck
+ * file system, where even SIGKILL waits). */
+#define KILLED_WAIT_MS 1000
+
+static long long monotonic_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+/* 1 when fd is readable before deadline, 0 at the deadline, -1 on error. */
+static int poll_until(int fd, long long deadline) {
+    for (;;) {
+        long long left = deadline - monotonic_ms();
+        struct pollfd p = {.fd = fd, .events = POLLIN, .revents = 0};
+        int n = poll(&p, 1, left > 0 ? (int)left : 0);
+        if (n > 0) return 1;
+        if (n < 0 && errno != EINTR) return -1;
+        if (n == 0 && left <= 0) return 0;
+    }
+}
+
+/* Waits for our child pid, at most FPS_HELPER_WAIT_MS (then kills it):
+ * 0 and its status, or -1. The deadline needs a pidfd (Linux 5.4: pidfd
+ * and waitid P_PIDFD); without one it waits as long as the command takes,
+ * which its own timer bounds. waitid(P_PIDFD) first makes sure the pidfd is
+ * our child: a pid someone else reaped (a SIGCHLD handler of the app) and
+ * the kernel gave to another process is never waited for, nor killed. */
+static NOINLINE int wait_helper(pid_t pid, int *status) {
+    int fd = (int)syscall(SYS_pidfd_open, pid, 0);
+    if (fd >= 0) {
+        siginfo_t si;
+        memset(&si, 0, sizeof(si));
+        int ours = waitid(P_PIDFD, (id_t)fd, &si, WEXITED | WNOHANG | WNOWAIT) == 0;
+        int r = ours ? poll_until(fd, monotonic_ms() + FPS_HELPER_WAIT_MS) : -1;
+        if (r == 0) {
+            kill(pid, SIGKILL);
+            r = poll_until(fd, monotonic_ms() + KILLED_WAIT_MS);
+            close(fd);
+            if (r == 1) waitpid(pid, status, 0);
+            return -1;
+        }
+        close(fd);
+        if (!ours) return -1;
+    }
+    while (waitpid(pid, status, 0) < 0)
+        if (errno != EINTR) return -1;
+    return 0;
+}
+
+/* Whether this call runs in a signal handler, as far as that can be told
+ * (DESIGN.md, 信号处理函数与 vfork 子进程): on the alternate signal stack,
+ * or with a synchronous fault signal (or SIGABRT) blocked, which a program
+ * does not do outside the handler of that signal (where the kernel blocks
+ * it). A handler on the normal stack for another signal is not seen. */
+static NOINLINE int in_signal_handler(void) {
+    stack_t ss;
+    if (sigaltstack(NULL, &ss) == 0 && (ss.ss_flags & SS_ONSTACK)) return 1;
+    sigset_t cur;
+    if (sigprocmask(SIG_BLOCK, NULL, &cur) != 0) return 0;
+    static const int faults[] = {SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGTRAP, SIGSYS, SIGABRT};
+    for (size_t i = 0; i < sizeof(faults) / sizeof(*faults); i++)
+        if (sigismember(&cur, faults[i]) == 1) return 1;
+    return 0;
+}
+
+/* Runs the command with argv (an internal mode) and waits for it: its
+ * exit status, or -1. No file actions: posix_spawn_file_actions_addopen
+ * copies the path with malloc; the command points the host side's stdin
+ * and stdout at /dev/null itself in these modes. */
+static int run_helper(char *const argv[]) {
     pid_t pid;
     struct spawn_args a = {real_posix_spawn, FPS_HELPER, &pid, NULL, NULL};
-    if (launch(NULL, argv, environ, LAUNCH_SPAWN, &a) != 0) return FPS_LOOKUP_ERROR;
+    if (launch(NULL, argv, environ, LAUNCH_SPAWN, &a) != 0) return -1;
     int status;
-    while (waitpid(pid, &status, 0) < 0)
-        if (errno != EINTR) return FPS_LOOKUP_ERROR;
-    if (!WIFEXITED(status)) return FPS_LOOKUP_ERROR;
-    switch (WEXITSTATUS(status)) {
+    if (wait_helper(pid, &status) != 0 || !WIFEXITED(status)) return -1;
+    return WEXITSTATUS(status);
+}
+
+/* Not from a signal handler: posix_spawn is not async-signal-safe (glibc's
+ * takes the abort lock), and a handler must not wait seconds for the host.
+ * The name then runs as if the host did not answer: locally. A vfork
+ * child does ask (Python's subprocess execs every PATH candidate there):
+ * posix_spawn's own child has a stack of its own, and the wait is bounded. */
+static int lookup_on_host(const struct fps_ctx *ctx, const char *name) {
+    (void)ctx;
+    if (in_signal_handler()) return FPS_LOOKUP_ERROR;
+    char *argv[] = {(char *)FPS_NAME, (char *)FPS_MODE_LOOKUP, (char *)name, NULL};
+    switch (run_helper(argv)) {
     case 0: return FPS_LOOKUP_HOST;
     case 1: return FPS_LOOKUP_NONE;
     default: return FPS_LOOKUP_ERROR;
@@ -771,8 +863,11 @@ static int recv_fds(int control, int *fds, size_t count, int cloexec) {
     msg.msg_iovlen = 1;
     msg.msg_control = u.buf;
     msg.msg_controllen = sizeof(u.buf);
+    /* The command closes its end when it is done, or gives up itself. */
+    if (poll_until(control, monotonic_ms() + FPS_HELPER_WAIT_MS) != 1) return -1;
     ssize_t n;
-    while ((n = recvmsg(control, &msg, cloexec ? MSG_CMSG_CLOEXEC : 0)) < 0 && errno == EINTR) {}
+    while ((n = recvmsg(control, &msg, cloexec ? MSG_CMSG_CLOEXEC | MSG_DONTWAIT : MSG_DONTWAIT)) < 0 &&
+           errno == EINTR) {}
     if (n <= 0) return -1;
     struct cmsghdr *c = CMSG_FIRSTHDR(&msg);
     if (!c || c->cmsg_level != SOL_SOCKET || c->cmsg_type != SCM_RIGHTS ||
@@ -824,7 +919,7 @@ static int delegate_socket(int domain, int type, int protocol, int *fds, size_t 
     int result = recv_fds(ctl[0], fds, count, (type & SOCK_CLOEXEC) != 0);
     close(ctl[0]);
     int status;
-    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+    wait_helper(pid, &status);
     return result;
 }
 

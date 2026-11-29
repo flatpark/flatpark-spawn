@@ -5,6 +5,7 @@
  * explicit copy of environ (the hook must read the envp it is given).
  * fork: fork while a second thread keeps malloc busy, exec in the child
  * (Chromium, node-pty): the hook must not take the allocator's locks.
+ * vfork: execvp in a vfork child (Python's subprocess).
  * execl* take at most two arguments. Exits with PROG's status, or 111 when
  * it could not start it.
  *
@@ -175,6 +176,15 @@ int main(int argc, char **argv) {
         int rc = mode[5] ? posix_spawnp(&pid, child[0], NULL, NULL, child, env)
                          : posix_spawn(&pid, child[0], NULL, NULL, child, env);
         if (rc != 0) { fprintf(stderr, "%s: %s\n", mode, strerror(rc)); return 111; }
+        int st;
+        waitpid(pid, &st, 0);
+        return status_code(st);
+    } else if (!strcmp(mode, "vfork")) {
+        pid_t pid = vfork();
+        if (pid == 0) {
+            execvp(child[0], child);
+            _exit(111);
+        }
         int st;
         waitpid(pid, &st, 0);
         return status_code(st);

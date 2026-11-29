@@ -41,6 +41,9 @@ const (
 	LevelFallback = int(C.FPS_LEVEL_FALLBACK)
 	LevelFull     = int(C.FPS_LEVEL_FULL)
 	PolicyMax     = int(C.FPS_POLICY_MAX)
+
+	AnswerTimeoutMS = int64(C.FPS_ANSWER_TIMEOUT_MS)
+	HelperWaitMS    = int64(C.FPS_HELPER_WAIT_MS)
 )
 
 // Ctx is the input of one decision.

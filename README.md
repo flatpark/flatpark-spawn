@@ -420,6 +420,11 @@ terminal configurations such as VS Code's `"path": "host-spawn"` keep working.
   a restart.
 - At `explicit` and `listed`, bash's fallback for a command the sandbox
   lacks prints `sh: NAME: command not found` (127) itself, in English.
+- When the host does not answer within 5 s (a hung session bus, proxy or
+  agent), a command that was waiting for it runs as if the host did not
+  have it: the sandbox's copy, or not found. In a signal handler (a crash
+  reporter's) the host is not asked at all: a name not yet known to be on
+  the host runs in the sandbox.
 - Sockets of a family the sandbox refuses (AF_VSOCK) are created on the
   host from level `listed` up.
 - Statically linked callers (Go programs, musl Rust such as Codex) are not
