@@ -136,6 +136,14 @@ flatpak run --command=flatpark-spawn com.visualstudio.code check com.visualstudi
 flatpak run --command=flatpark-spawn com.visualstudio.code set com.visualstudio.code level=listed forward+=node
 ```
 
+The first time, while VS Code does not have the permission yet (FlatPark
+apps come without it), give it the permission for that one run; setting
+a level then grants VS Code what the level needs:
+
+```sh
+flatpak run --talk-name=org.freedesktop.Flatpak --command=flatpark-spawn com.visualstudio.code set com.visualstudio.code level=listed forward+=node
+```
+
 More examples, shortened with
 `alias fps='flatpak run --command=flatpark-spawn com.visualstudio.code'`:
 
@@ -148,19 +156,15 @@ fps set --default level=unset                  # remove default: (fallback)
 ```
 
 - The app you run it through must be able to reach the host, that is have
-  `--talk-name=org.freedesktop.Flatpak`. An app without it (level `off`,
-  or as FlatPark apps come by default) cannot: the command exits 2 and
-  says what to run instead. Either give the app the permission
-  (`flatpak override --user --talk-name=org.freedesktop.Flatpak
-  com.visualstudio.code`) and run it again, or give it the permission for
-  this one run only:
-
-  ```sh
-  flatpak run --talk-name=org.freedesktop.Flatpak --command=flatpark-spawn com.visualstudio.code set com.visualstudio.code level=listed
-  ```
-
-  Setting a level then grants or removes the permission as the level needs
-  (see below).
+  `--talk-name=org.freedesktop.Flatpak`. Without it (level `off`, or as
+  FlatPark apps come by default) the command exits 2 and says what to run
+  instead: first the same command with `flatpak run
+  --talk-name=org.freedesktop.Flatpak`, the permission for that one run,
+  as above; or `flatpak override --user
+  --talk-name=org.freedesktop.Flatpak <app-id>` and the command again,
+  which also switches flatpark-spawn on for that app from then on (at its
+  level, `default:` unless it has its own). Setting a level grants or
+  removes the permission as the level needs (see below).
 - `level=LEVEL`; `level=default` removes the app's own level;
   `--reset` removes the app's whole entry (`apps.<id>`), and
   `set --default level=unset` removes `default:` itself.

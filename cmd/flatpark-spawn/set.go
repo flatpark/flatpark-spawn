@@ -104,18 +104,20 @@ func viaHost(args []string, stderr io.Writer) int {
 }
 
 // noHost says why `set`/`check APP-ID` could not reach the host, and how to
-// make it: the app running it needs the talk-name, for good (an override)
-// or for this one run (flatpak run --talk-name).
+// make it: the app running it needs the talk-name, first for this one run
+// (flatpak run --talk-name), else for good (an override, which also
+// switches flatpark-spawn on for that app).
 func noHost(args []string, err error, stderr io.Writer) {
 	self := os.Getenv("FLATPAK_ID")
 	if self == "" {
 		self = "<app-id>"
 	}
 	fmt.Fprintf(stderr, "%s: %s: cannot reach the host from %s: %v\n", names.Name, args[0], self, err)
-	fmt.Fprintf(stderr, "It runs on the host, which needs this app to have --talk-name=%s. On the host, run\n", talkName)
-	fmt.Fprintf(stderr, "  flatpak override --user --talk-name=%s %s\n", talkName, self)
-	fmt.Fprintf(stderr, "and run this again; or, without keeping the permission, run it once as\n")
+	fmt.Fprintf(stderr, "It runs on the host, which needs this app to have --talk-name=%s. Give it that for this one run:\n", talkName)
 	fmt.Fprintf(stderr, "  flatpak run --talk-name=%s --command=%s %s %s\n", talkName, names.Name, self, shellJoin(args))
+	fmt.Fprintf(stderr, "or for good, on the host, and run this again:\n")
+	fmt.Fprintf(stderr, "  flatpak override --user --talk-name=%s %s\n", talkName, self)
+	fmt.Fprintf(stderr, "(that also switches flatpark-spawn on for %s from then on, at its level: default: unless it has its own)\n", self)
 	fmt.Fprintf(stderr, "(The FlatPark manager does the same without a terminal.)\n")
 }
 
