@@ -408,15 +408,8 @@ func (p *parser) names(v *yaml.Node, key string, minus bool) []string {
 	var out []string
 	have := map[string]bool{}
 	for _, it := range p.list(v, key) {
-		name := it.Value
-		if minus {
-			name = strings.TrimPrefix(name, "-")
-		} else if strings.HasPrefix(name, "-") && ValidName(name[1:]) {
-			p.add(it.Line, "%s: %q: -name removes a global entry, only below apps.<id>", key, it.Value)
-			continue
-		}
-		if !ValidName(name) || !plain(name) {
-			p.add(it.Line, "%s: %q is not a command name (no '/', not . or .., no spaces)", key, it.Value)
+		if msg := nameEntry(it.Value, minus); msg != "" {
+			p.add(it.Line, "%s: %q%s", key, it.Value, msg)
 			continue
 		}
 		if !have[it.Value] {
@@ -427,33 +420,55 @@ func (p *parser) names(v *yaml.Node, key string, minus bool) []string {
 	return out
 }
 
+// nameEntry checks one entry of shims or local: "" when it is fine, else
+// the rest of the message after the quoted entry. With minus, "-name"
+// (apps.<id>) is fine too.
+func nameEntry(e string, minus bool) string {
+	name := e
+	if minus {
+		name = strings.TrimPrefix(name, "-")
+	} else if strings.HasPrefix(name, "-") && ValidName(name[1:]) {
+		return ": -name removes a global entry, only below apps.<id>"
+	}
+	if !ValidName(name) || !plain(name) {
+		return " is not a command name (no '/', not . or .., no spaces)"
+	}
+	return ""
+}
+
+// forwardEntry checks one entry of apps.<id>.forward and returns it as
+// Config has it (a path expanded and cleaned), or "" and the rest of the
+// message after the quoted entry.
+func forwardEntry(e, home string) (string, string) {
+	switch {
+	case strings.HasPrefix(e, "-"):
+		return "", ": there is no global forward list to remove from"
+	case strings.HasPrefix(e, "/") || strings.HasPrefix(e, "~"):
+		d, msg := absPath(e, home)
+		if msg != "" {
+			return "", " " + msg
+		}
+		if d == "/app" || strings.HasPrefix(d, "/app/") {
+			return "", ": running /app programs on the host is not supported in this version"
+		}
+		if !plain(d) || d == "/" {
+			return "", " is not a usable path"
+		}
+		return d, ""
+	case !ValidName(e) || !plain(e):
+		return "", " is not a command name or an absolute path"
+	}
+	return e, ""
+}
+
 // forward reads apps.<id>.forward: names and absolute host paths.
 func (p *parser) forward(v *yaml.Node, key string) []string {
 	var out []string
 	have := map[string]bool{}
 	for _, it := range p.list(v, key) {
-		e := it.Value
-		switch {
-		case strings.HasPrefix(e, "-"):
-			p.add(it.Line, "%s: %q: there is no global forward list to remove from", key, e)
-			continue
-		case strings.HasPrefix(e, "/") || strings.HasPrefix(e, "~"):
-			d, msg := absPath(e, p.home)
-			if msg != "" {
-				p.add(it.Line, "%s: %q %s", key, e, msg)
-				continue
-			}
-			if d == "/app" || strings.HasPrefix(d, "/app/") {
-				p.add(it.Line, "%s: %q: running /app programs on the host is not supported in this version", key, e)
-				continue
-			}
-			if !plain(d) || d == "/" {
-				p.add(it.Line, "%s: %q is not a usable path", key, e)
-				continue
-			}
-			e = d
-		case !ValidName(e) || !plain(e):
-			p.add(it.Line, "%s: %q is not a command name or an absolute path", key, e)
+		e, msg := forwardEntry(it.Value, p.home)
+		if msg != "" {
+			p.add(it.Line, "%s: %q%s", key, it.Value, msg)
 			continue
 		}
 		if !have[e] {

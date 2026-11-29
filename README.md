@@ -394,8 +394,9 @@ defined once, in `names.mk`; `make gen` regenerates `internal/names` and
 `spawnconf/names.go`.
 
 The configuration's schema, the per-app policy (`Resolve`), the routing
-rules (`Route`, the same as the library's, tested against it) and the
-status file are a public Go package,
+rules (`Route`, the same as the library's, tested against it), the status
+file and changes to config.yaml that keep its comments and layout (`Edit`)
+are a public Go package,
 `github.com/flatpark/flatpark-spawn/spawnconf` (pure Go, no cgo), for the
 FlatPark manager and other tools.
 
