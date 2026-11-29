@@ -53,6 +53,8 @@ func main() {
 			os.Exit(lookup(os.Args[2:]))
 		case names.ModeSocket:
 			os.Exit(socketHelper(os.Args[2:]))
+		case names.ModeCLI:
+			os.Exit(hostCLI(os.Args[2:]))
 		}
 	}
 	// Subcommands, under our own name only. `check` alone or with an app

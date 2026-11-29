@@ -29,7 +29,9 @@
 #                carry FLATPARK_SPAWN_CONFIG=.build/e2e-run/config/config.yaml
 #                and FLATPARK_SPAWN_STATE=.build/e2e-run/state, so the agent
 #                never reads ~/.config/flatpark-spawn nor writes below
-#                ~/.local/state; checked at the end),
+#                ~/.local/state; checked at the end; and, for levels.sh's
+#                set from inside the apps, Flatpak user directories of its
+#                own, so no real override is written),
 #                $XDG_RUNTIME_DIR/flatpark-spawn if it did not exist (if it
 #                did, only the entries of the temporary mise project)
 set -eu

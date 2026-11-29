@@ -26,6 +26,7 @@ const (
 	ModeShell  = "--x-shell"
 	ModeSocket = "--x-socket"
 	ModeAgent  = "--x-agent"
+	ModeCLI    = "--x-cli"
 )
 
 // Version is set at build time with -ldflags -X.

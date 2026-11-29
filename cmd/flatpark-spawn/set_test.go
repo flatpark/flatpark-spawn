@@ -318,20 +318,57 @@ func TestSetErrors(t *testing.T) {
 	}
 }
 
-func TestSetInSandbox(t *testing.T) {
+// Inside an app that cannot reach the host (no talk-name; here no session
+// bus at all): exit 2, with the two ways to give it the permission.
+func TestSetInSandboxNoHost(t *testing.T) {
 	info := filepath.Join(t.TempDir(), ".flatpak-info")
 	if err := os.WriteFile(info, []byte("[Application]\nname=x\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	defer func(old string) { flatpakInfo = old }(flatpakInfo)
 	flatpakInfo = info
+	t.Setenv("DBUS_SESSION_BUS_ADDRESS", "unix:path="+filepath.Join(t.TempDir(), "no-bus"))
+	t.Setenv("FLATPAK_ID", "com.example.Me")
 	var out, errb bytes.Buffer
-	if code := runSet([]string{"com.example.App", "level=full"}, &out, &errb); code != 2 ||
-		errb.String() != "flatpark-spawn: set: run it on the host, or use the FlatPark manager\n" {
-		t.Errorf("%d %q", code, errb.String())
+	code := runSet([]string{"com.example.App", "level=full", "forward+=it's"}, &out, &errb)
+	for _, s := range []string{
+		"flatpark-spawn: set: cannot reach the host from com.example.Me: ",
+		"\n  flatpak override --user --talk-name=org.freedesktop.Flatpak com.example.Me\n",
+		"\n  flatpak run --talk-name=org.freedesktop.Flatpak --command=flatpark-spawn com.example.Me set com.example.App level=full 'forward+=it'\\''s'\n",
+	} {
+		if !strings.Contains(errb.String(), s) {
+			t.Errorf("missing %q in\n%s", s, errb.String())
+		}
 	}
-	if code := checkApp("com.example.App", &out, &errb); code != 2 {
-		t.Errorf("check: %d", code)
+	if code != 2 || out.Len() != 0 {
+		t.Errorf("exit %d, stdout %q", code, out.String())
+	}
+	errb.Reset()
+	if code := checkApp("com.example.App", &out, &errb); code != 2 || !strings.Contains(errb.String(), "flatpark-spawn: check: cannot reach the host") {
+		t.Errorf("check: %d %s", code, errb.String())
+	}
+	// --help needs no host.
+	out.Reset()
+	if code := runSet([]string{"--help"}, &out, &errb); code != 0 || !strings.Contains(out.String(), "--reset") {
+		t.Errorf("help: %d", code)
+	}
+}
+
+// The host end of an app's set/check: --x-cli SUBCOMMAND ..., as
+// HostCommand runs it.
+func TestHostCLI(t *testing.T) {
+	w := newFakeWorld(t)
+	out, errs, code := w.run(t, "--x-cli", "set", "com.example.App", "shims+=rg")
+	if code != 0 || !strings.Contains(read(t, w.config), "  com.example.App:\n    shims: [rg]\n") {
+		t.Fatalf("%d %s %s", code, out, errs)
+	}
+	if out, _, code := w.run(t, "--x-cli", "check", "com.example.App"); code != 0 || !strings.Contains(out, "shims      rg\n") {
+		t.Errorf("check: %d %s", code, out)
+	}
+	for _, args := range [][]string{{"--x-cli"}, {"--x-cli", "login"}, {"--x-cli", "check"}, {"--x-cli", "check", "nope"}} {
+		if _, errs, code := w.run(t, args...); code != 2 || !strings.Contains(errs, "expected set ... or check APP-ID") {
+			t.Errorf("%v: %d %s", args, code, errs)
+		}
 	}
 }
 
