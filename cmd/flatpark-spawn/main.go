@@ -91,12 +91,16 @@ func hostEnv() map[string]string {
 // keyed its decision on, and the one the login PATH is taken in.
 func cwd() string { return sandbox.Getwd() }
 
+// errNoAnswer: the host did not answer within sandbox.AnswerTimeout.
+var errNoAnswer = fmt.Errorf("no answer from the host within %v", sandbox.AnswerTimeout)
+
 // hostRun runs target on the host for the forwarding paths (the preload
 // library's exec, bash's command_not_found_handle, shims): directly from a
 // fresh cache entry, else through the agent, as a request of kind via
 // (agent.Via*). It does not return when the command ran (this process then
 // ends as the host process did); otherwise it returns why it did not, with
-// our terminal restored.
+// our terminal restored. Starting it, and the agent's answer, take at most
+// sandbox.AnswerTimeout: the caller waits for an exec.
 func hostRun(target, argv0 string, rest []string, via string) (proto.Reply, error) {
 	bare := !strings.ContainsRune(target, '/')
 	cache := sandbox.CacheFromEnv()
@@ -115,27 +119,44 @@ func hostRun(target, argv0 string, rest []string, via string) (proto.Reply, erro
 	// other than its stdin; that takes the agent.
 	if bare && (term == nil || term.Ctty < 0) {
 		if hit, ok := cache.Lookup(target); ok {
-			if r, err := sandbox.StartDirect(hit, dir, rest, env, stdio); err == nil {
+			var r *sandbox.Running
+			var err error
+			if !sandbox.Within(sandbox.AnswerTimeout, func() { r, err = sandbox.StartDirect(hit, dir, rest, env, stdio) }) {
+				// The bus hangs: the agent would wait the same.
+				term.Finish()
+				return proto.Reply{}, errNoAnswer
+			}
+			if err == nil {
 				term.HostHasSlave()
 				waitAndExit(r, term)
 			}
 		}
 	}
-	r, err := sandbox.Start(sandbox.Call{
-		Mode:  agent.ModeExec,
-		Args:  append([]string{dir, target, argv0}, rest...),
-		Env:   env,
-		Stdio: stdio,
-		Extra: extra,
-		Ctty:  ctty,
-		Via:   via,
-	})
-	if err != nil {
+	var r *sandbox.Running
+	var reply proto.Reply
+	var err error
+	if !sandbox.Within(sandbox.AnswerTimeout, func() {
+		r, err = sandbox.Start(sandbox.Call{
+			Mode:  agent.ModeExec,
+			Args:  append([]string{dir, target, argv0}, rest...),
+			Env:   env,
+			Stdio: stdio,
+			Extra: extra,
+			Ctty:  ctty,
+			Via:   via,
+		})
+		if err == nil {
+			reply, err = r.Reply()
+		}
+	}) {
+		term.Finish()
+		return proto.Reply{}, errNoAnswer
+	}
+	if r == nil {
 		term.Finish()
 		return proto.Reply{}, fmt.Errorf("cannot run on the host: %w", err)
 	}
 	term.HostHasSlave()
-	reply, err := r.Reply()
 	if err != nil {
 		r.Done()
 		term.Finish()
@@ -236,12 +257,28 @@ func listed(list, name string) bool {
 	return false
 }
 
+// answerWithin runs f, a request the preload library waits for, and
+// returns its exit code, or failed when it took longer than
+// sandbox.AnswerTimeout.
+func answerWithin(failed int, f func() int) int {
+	code := make(chan int, 1)
+	if !sandbox.Within(sandbox.AnswerTimeout, func() { code <- f() }) {
+		return failed
+	}
+	return <-code
+}
+
 // lookup answers the preload library: 0 the host has NAME, 1 it does not,
-// 2 the host could not be asked. The answer is cached either way.
+// 2 the host could not be asked (or did not answer in time). The answer is
+// cached either way.
 func lookup(args []string) int {
 	if len(args) != 1 || !sandbox.ValidName(args[0]) {
 		return 2
 	}
+	return answerWithin(2, func() int { return lookupName(args[0]) })
+}
+
+func lookupName(name string) int {
 	// The host side gets /dev/null as stdin and stdout, not the caller's.
 	// Opened here rather than with posix_spawn file actions in the preload
 	// library, which would allocate in a fork or vfork child.
@@ -252,7 +289,7 @@ func lookup(args []string) int {
 	}
 	r, err := sandbox.Start(sandbox.Call{
 		Mode:  agent.ModeLookup,
-		Args:  []string{cwd(), args[0]},
+		Args:  []string{cwd(), name},
 		Stdio: stdio,
 		Via:   agent.ViaAuto,
 	})
@@ -264,7 +301,7 @@ func lookup(args []string) int {
 	if err != nil {
 		return 2
 	}
-	sandbox.CacheFromEnv().RecordReply(args[0], reply)
+	sandbox.CacheFromEnv().RecordReply(name, reply)
 	switch reply.Kind {
 	case proto.Found:
 		return 0
@@ -280,6 +317,10 @@ func socketHelper(args []string) int {
 	if len(args) != 4 {
 		return 2
 	}
+	return answerWithin(1, func() int { return makeSocket(args) })
+}
+
+func makeSocket(args []string) int {
 	r, err := sandbox.Start(sandbox.Call{
 		Mode:    agent.ModeSocket,
 		Args:    args,

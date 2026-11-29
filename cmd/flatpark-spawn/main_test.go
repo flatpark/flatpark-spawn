@@ -7,8 +7,12 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
+
+	"github.com/flatpark/flatpark-spawn/internal/sandbox"
 )
 
 // The tests run this test binary as the command: through links in a shim
@@ -262,5 +266,77 @@ func TestShellFallbackByLevel(t *testing.T) {
 		if asked := w.bus.Load() > before; asked != tc.asked {
 			t.Errorf("%s: asked the host %v, want %v", tc.name, asked, tc.asked)
 		}
+	}
+}
+
+// silentBus is a session bus that accepts connections and never says a
+// word (a hung xdg-dbus-proxy or session helper): godbus waits in the
+// authentication forever. It returns the variable that points at it.
+func silentBus(t *testing.T, dir string) string {
+	t.Helper()
+	sock := filepath.Join(dir, "silent-bus")
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var mu sync.Mutex
+	var conns []net.Conn
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			mu.Lock()
+			conns = append(conns, c)
+			mu.Unlock()
+		}
+	}()
+	t.Cleanup(func() {
+		ln.Close()
+		mu.Lock()
+		for _, c := range conns {
+			c.Close()
+		}
+		mu.Unlock()
+	})
+	return "DBUS_SESSION_BUS_ADDRESS=unix:path=" + sock
+}
+
+// TestNoAnswerFromTheHost: every request an exec waits for gives up after
+// sandbox.AnswerTimeout when the bus never answers, and goes on as without
+// the host: the preload library's lookup says "could not ask" (2, the exec
+// then runs locally), a forward and a shim run the sandbox's copy, a
+// socket fails (REVIEW-0.3, critical 2).
+func TestNoAnswerFromTheHost(t *testing.T) {
+	w := newShimWorld(t)
+	bus := silentBus(t, w.root)
+	self := filepath.Join(w.root, "flatpark-spawn")
+	full := w.policy(t, "full", "")
+	for _, tc := range []struct {
+		name   string
+		cmd    string
+		args   []string
+		code   int
+		outHas string
+	}{
+		{"lookup", self, []string{"--x-lookup", "fps-x"}, 2, ""},
+		{"forward, the sandbox has it", self, []string{"--x-exec", "fps-both", "fps-both", "a"}, 0, "local: fps-both a "},
+		{"forward, nowhere", self, []string{"--x-exec", "fps-x", "fps-x"}, 127, ""},
+		{"shim", "fps-both", []string{"b"}, 0, "local: fps-both b "},
+		{"socket", self, []string{"--x-socket", "40", "1", "0", "1"}, 1, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			start := time.Now()
+			out, errs, code := w.run(t, append(full, bus), tc.cmd, tc.args...)
+			took := time.Since(start)
+			if code != tc.code || !strings.Contains(out, tc.outHas) {
+				t.Errorf("exit %d, stdout %q, stderr %q; want exit %d, stdout with %q", code, out, errs, tc.code, tc.outHas)
+			}
+			if took < sandbox.AnswerTimeout-time.Second || took > sandbox.AnswerTimeout+3*time.Second {
+				t.Errorf("took %v, want about %v", took, sandbox.AnswerTimeout)
+			}
+		})
 	}
 }

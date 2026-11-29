@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"debug/elf"
 	"fmt"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -14,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 // world is a built library with its fixtures: mount stands in for
@@ -86,7 +88,14 @@ flatpark-spawn) ;;
 *) echo "shim: ${0##*/} $*"; exit 0 ;;
 esac
 case $1 in
---x-lookup) case $2 in fps-hostonly|fps-both) exit 0 ;; esac; exit 1 ;;
+--x-lookup)
+	[ -n "${FPS_TEST_LOG-}" ] && echo "lookup $2" >>"$FPS_TEST_LOG"
+	case $2 in
+	fps-hostonly|fps-both) exit 0 ;;
+	# A command that hangs and does not give up itself (its pid first).
+	fps-hang) echo $$ >"$FPS_TEST_LOG.pid"; exec sleep 60 ;;
+	esac
+	exit 1 ;;
 --x-exec) t=$2; shift 3; echo "host: $t argc=$#"; exit 0 ;;
 esac
 exit 2
@@ -121,32 +130,11 @@ func setup(t *testing.T) world {
 		if buildErr = copySources(src); buildErr != nil {
 			return
 		}
-		env := os.Environ()
-		for k, v := range vars {
-			env = append(env, k+"="+v)
-		}
-		env = append(env, "MOUNT="+w.mount)
-		cmd := exec.Command("sh", filepath.Join(repo, "scripts", "gen-names.sh"), "c")
-		cmd.Env = env
-		h, err := cmd.Output()
-		if err != nil {
-			buildErr = fmt.Errorf("gen-names.sh: %v", err)
+		if buildErr = buildLib(cc, vars, w.mount, src, gen, w.lib); buildErr != nil {
 			return
 		}
-		if buildErr = os.WriteFile(filepath.Join(gen, "names.h"), h, 0o644); buildErr != nil {
+		if buildErr = run(dir, cc, "-O2", "-pthread", "-o", w.launch, filepath.Join(src, "launch.c")); buildErr != nil {
 			return
-		}
-		// The Makefile's flags.
-		flags := []string{"-std=c11", "-O2", "-fPIC", "-Wall", "-Wextra", "-Werror", "-fvisibility=hidden",
-			"-D_FORTIFY_SOURCE=2", "-I" + gen, "-I" + src, "-shared", "-Wl,-z,relro,-z,now", "-Wl,--as-needed",
-			"-o", w.lib, filepath.Join(src, "preload.c"), filepath.Join(src, "route.c")}
-		for _, step := range [][]string{
-			flags,
-			{"-O2", "-pthread", "-o", w.launch, filepath.Join(src, "launch.c")},
-		} {
-			if buildErr = run(dir, cc, step...); buildErr != nil {
-				return
-			}
 		}
 		if buildErr = os.WriteFile(w.helper, []byte(fakeHost), 0o755); buildErr != nil {
 			return
@@ -169,6 +157,35 @@ func setup(t *testing.T) world {
 		t.Fatal(buildErr)
 	}
 	return built
+}
+
+// buildLib generates names.h into gen with the mount point mount (where
+// the library finds the command) and builds the library from src into
+// lib, with the Makefile's flags.
+func buildLib(cc string, vars map[string]string, mount, src, gen, lib string) error {
+	env := os.Environ()
+	for k, v := range vars {
+		env = append(env, k+"="+v)
+	}
+	env = append(env, "MOUNT="+mount)
+	cmd := exec.Command("sh", filepath.Join(repo, "scripts", "gen-names.sh"), "c")
+	cmd.Env = env
+	h, err := cmd.Output()
+	if err != nil {
+		return fmt.Errorf("gen-names.sh: %v", err)
+	}
+	if err := os.MkdirAll(gen, 0o755); err != nil {
+		return err
+	}
+	if err := os.WriteFile(filepath.Join(gen, "names.h"), h, 0o644); err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(lib), 0o755); err != nil {
+		return err
+	}
+	return run(gen, cc, "-std=c11", "-O2", "-fPIC", "-Wall", "-Wextra", "-Werror", "-fvisibility=hidden",
+		"-D_FORTIFY_SOURCE=2", "-I"+gen, "-I"+src, "-shared", "-Wl,-z,relro,-z,now", "-Wl,--as-needed",
+		"-o", lib, filepath.Join(src, "preload.c"), filepath.Join(src, "route.c"))
 }
 
 func TestMain(m *testing.M) {
@@ -646,3 +663,195 @@ func TestStackBound(t *testing.T) {
 		t.Errorf("the library's code may use %d bytes of stack, more than %d: %s", worst, stackLimit, strings.Join(chain, " -> "))
 	}
 }
+
+var (
+	realOnce sync.Once
+	realLib  string
+	realBin  string
+	realErr  error
+)
+
+// realCommand: the library built to find the real flatpark-spawn command
+// (go build ./cmd/flatpark-spawn) at its mount point.
+func realCommand(t *testing.T, w world) (lib, bin string) {
+	t.Helper()
+	cc, err := exec.LookPath("cc")
+	if err != nil {
+		t.Skip("no cc")
+	}
+	goTool, err := exec.LookPath("go")
+	if err != nil {
+		t.Skip("no go")
+	}
+	vars := readNames(t)
+	realOnce.Do(func() {
+		mount := filepath.Join(w.dir, "real-mnt")
+		realBin = filepath.Join(mount, "bin", vars["NAME"])
+		realLib = filepath.Join(mount, "lib", vars["LIB"])
+		cmd := exec.Command(goTool, "build", "-o", realBin, "./cmd/"+vars["NAME"])
+		cmd.Dir = repo
+		cmd.Env = append(os.Environ(), "CGO_ENABLED=0")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			realErr = fmt.Errorf("go build: %v\n%s", err, out)
+			return
+		}
+		realErr = buildLib(cc, vars, mount, filepath.Join(w.dir, "src"), filepath.Join(w.dir, "real-gen"), realLib)
+	})
+	if realErr != nil {
+		t.Fatal(realErr)
+	}
+	return realLib, realBin
+}
+
+// silentBus is a session bus that accepts connections and never answers
+// (a hung xdg-dbus-proxy or session helper); the variable pointing at it.
+func silentBus(t *testing.T) string {
+	t.Helper()
+	sock := filepath.Join(t.TempDir(), "bus")
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var mu sync.Mutex
+	var conns []net.Conn
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			mu.Lock()
+			conns = append(conns, c)
+			mu.Unlock()
+		}
+	}()
+	t.Cleanup(func() {
+		ln.Close()
+		mu.Lock()
+		for _, c := range conns {
+			c.Close()
+		}
+		mu.Unlock()
+	})
+	return "DBUS_SESSION_BUS_ADDRESS=unix:path=" + sock
+}
+
+// running lists the processes whose executable is exe.
+func running(exe string) []string {
+	var pids []string
+	dirs, _ := os.ReadDir("/proc")
+	for _, d := range dirs {
+		if l, err := os.Readlink(filepath.Join("/proc", d.Name(), "exe")); err == nil && l == exe {
+			pids = append(pids, d.Name())
+		}
+	}
+	return pids
+}
+
+// TestHostDoesNotAnswer: an exec whose name has to be looked up returns
+// within a bound and runs locally (here: ENOENT) when the host does not
+// answer, and leaves no command behind (REVIEW-0.3, critical 2). Before
+// 0.3.1 it waited forever.
+func TestHostDoesNotAnswer(t *testing.T) {
+	w := setup(t)
+	answer := time.Duration(answerTimeoutMS(t)) * time.Millisecond
+	helperWait := time.Duration(helperWaitMS(t)) * time.Millisecond
+	t.Run("a bus that never answers: the command gives up", func(t *testing.T) {
+		t.Parallel()
+		lib, bin := realCommand(t, w)
+		env := []string{"PATH=/usr/bin:/bin", "HOME=" + w.dir, "LC_ALL=C", "LD_PRELOAD=" + lib,
+			"FLATPARK_SPAWN_ENABLE=1", "FLATPARK_SPAWN_CACHE=" + policyDir(t, "level fallback\n"), silentBus(t)}
+		start := time.Now()
+		out, errs, code := w.start(t, env, "execvp", "fps-nowhere")
+		took := time.Since(start)
+		if code != 111 || out != "" || !strings.Contains(errs, "No such file or directory") {
+			t.Errorf("exit %d %q %q, want ENOENT", code, out, errs)
+		}
+		if took < answer-time.Second || took > answer+2*time.Second {
+			t.Errorf("took %v, want about %v", took, answer)
+		}
+		if left := running(bin); len(left) > 0 {
+			t.Errorf("the command is still running: %v", left)
+		}
+	})
+	t.Run("a command that does not give up: killed", func(t *testing.T) {
+		t.Parallel()
+		log := filepath.Join(t.TempDir(), "log")
+		env := w.env("/usr/bin:/bin", "FPS_TEST_LOG="+log)
+		env[5] = "FLATPARK_SPAWN_CACHE=" + policyDir(t, "level fallback\n")
+		start := time.Now()
+		out, errs, code := w.start(t, env, "execvp", "fps-hang")
+		took := time.Since(start)
+		if code != 111 || out != "" || !strings.Contains(errs, "No such file or directory") {
+			t.Errorf("exit %d %q %q, want ENOENT", code, out, errs)
+		}
+		if took < helperWait-time.Second || took > helperWait+2*time.Second {
+			t.Errorf("took %v, want about %v", took, helperWait)
+		}
+		pid, err := os.ReadFile(log + ".pid")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Stat(filepath.Join("/proc", strings.TrimSpace(string(pid)))); err == nil {
+			t.Errorf("the command (pid %s) is still there", strings.TrimSpace(string(pid)))
+		}
+	})
+}
+
+// TestNoLookupInSignalHandler: in a signal handler a name is not looked up
+// on the host (posix_spawn and a wait of seconds have no place there): it
+// runs as if the host did not answer. A vfork child does look it up
+// (Python's subprocess execs there). DESIGN.md, 信号处理函数与 vfork 子进程.
+func TestNoLookupInSignalHandler(t *testing.T) {
+	w := setup(t)
+	log := filepath.Join(t.TempDir(), "log")
+	env := w.env("/usr/bin:/bin", "FPS_TEST_LOG="+log)
+	env[5] = "FLATPARK_SPAWN_CACHE=" + policyDir(t, "level full\n")
+	asked := func() bool {
+		b, err := os.ReadFile(log)
+		os.Remove(log)
+		return err == nil && strings.Contains(string(b), "lookup fps-hostonly")
+	}
+	for _, mode := range []string{"execvp", "vfork"} {
+		out, errs, code := w.start(t, env, mode, "fps-hostonly")
+		if out != "host: fps-hostonly argc=0\n" || code != 0 || !asked() {
+			t.Errorf("%s: exit %d %q %q, want it looked up and forwarded", mode, code, out, errs)
+		}
+	}
+	for _, how := range []string{"sig", "sigfork"} {
+		out, errs, code := w.start(t, env, how, "16384", "execvp", "fps-hostonly")
+		if code != 111 || out != "" || asked() {
+			t.Errorf("%s: exit %d %q %q, want it not looked up (ENOENT)", how, code, out, errs)
+		}
+	}
+}
+
+var defineRe = regexp.MustCompile(`(?m)^#define (FPS_[A-Z_]+) \(?([A-Z_0-9]+)(?: \+ (\d+))?\)?$`)
+
+// routeDefine is a number #defined in preload/route.h: a literal, or
+// another define plus a literal.
+func routeDefine(t *testing.T, name string) int64 {
+	t.Helper()
+	b, err := os.ReadFile(filepath.Join(repo, "preload", "route.h"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range defineRe.FindAllStringSubmatch(string(b), -1) {
+		if m[1] != name {
+			continue
+		}
+		var v, add int64
+		if _, err := fmt.Sscan(m[2], &v); err != nil {
+			v = routeDefine(t, m[2])
+		}
+		if m[3] != "" {
+			fmt.Sscan(m[3], &add)
+		}
+		return v + add
+	}
+	t.Fatalf("%s not in route.h", name)
+	return 0
+}
+
+func answerTimeoutMS(t *testing.T) int64 { return routeDefine(t, "FPS_ANSWER_TIMEOUT_MS") }
+func helperWaitMS(t *testing.T) int64    { return routeDefine(t, "FPS_HELPER_WAIT_MS") }

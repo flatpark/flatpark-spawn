@@ -20,8 +20,8 @@ import (
 
 // probeTimeout bounds enable.sh's round trip at app start (it may run the
 // login shell to resolve shims): past it the app starts with the policy
-// and the shims it had.
-const probeTimeout = 5 * time.Second
+// and the shims it had. The same bound as every request an exec waits for.
+const probeTimeout = sandbox.AnswerTimeout
 
 // checkTimeout bounds `check` (it may run the login shell).
 const checkTimeout = 30 * time.Second
