@@ -49,16 +49,16 @@ modules:
         filename: flatpark-spawn.tar.gz
         only-arches:
           - x86_64
-        url: https://github.com/flatpark/flatpark-spawn/releases/download/v0.2.0/flatpark-spawn-0.2.0-x86_64.tar.gz
-        sha256: 2c27c3f40b949f17d4746150d6fa77cc43fdec5439c489d8bfb3f58819fa6089
-        size: 1952999
+        url: https://github.com/flatpark/flatpark-spawn/releases/download/v0.3.0/flatpark-spawn-0.3.0-x86_64.tar.gz
+        sha256: 04f351cc2d5b6e6cbddb440269cdf2f1ee68cba21208f7465b514f80cf403d2b
+        size: 2128268
       - type: extra-data
         filename: flatpark-spawn.tar.gz
         only-arches:
           - aarch64
-        url: https://github.com/flatpark/flatpark-spawn/releases/download/v0.2.0/flatpark-spawn-0.2.0-aarch64.tar.gz
-        sha256: 989a8d69046a622eeb21ab7e62d7d3fd40713ce4b49d11a61c234b221c3cdba9
-        size: 1758644
+        url: https://github.com/flatpark/flatpark-spawn/releases/download/v0.3.0/flatpark-spawn-0.3.0-aarch64.tar.gz
+        sha256: ce2d859ba2a9fea7b76ce1c9d373a313e42cef6a8ba22589ec5780cd0ca26ac4
+        size: 1918374
       # END MANAGED EXTRA-DATA
       - type: file
         path: apply_extra.sh
