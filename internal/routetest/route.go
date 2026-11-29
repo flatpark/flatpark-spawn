@@ -9,6 +9,8 @@ package routetest
 
 void rt_reset(const char *host);
 void rt_set_shim_dir(const char *dir);
+void rt_set_policy(const char *text);
+int rt_policy_level(const char *text);
 int rt_lookups(void);
 int rt_route(const char *path, const char *local, const char *cache_host, const char *cache_none,
              const char *cwd, int tmp_shared, long long now, const char *file, char **argv,
@@ -32,6 +34,12 @@ const (
 	CacheNone     = int(C.FPS_CACHE_NONE)
 	NegTTLLocal   = int64(C.FPS_NEG_TTL_LOCAL)
 	NegTTLMissing = int64(C.FPS_NEG_TTL_MISSING)
+
+	LevelOff      = int(C.FPS_LEVEL_OFF)
+	LevelExplicit = int(C.FPS_LEVEL_EXPLICIT)
+	LevelListed   = int(C.FPS_LEVEL_LISTED)
+	LevelFallback = int(C.FPS_LEVEL_FALLBACK)
+	LevelFull     = int(C.FPS_LEVEL_FULL)
 )
 
 // Ctx is the input of one decision.
@@ -45,6 +53,9 @@ type Ctx struct {
 	Now       int64
 	HostHas   string // ':'-separated names the fake host lookup reports
 	ShimDir   string // FLATPARK_SPAWN_SHIMS
+	// Policy is the policy file's text; "" for none, which these tests
+	// take as level full (0.2's behaviour).
+	Policy string
 }
 
 func cstr(s string) *C.char {
@@ -76,6 +87,9 @@ func Route(c Ctx, file string, argv []string, pathSearch bool) (int, string, int
 	shims := cstr(c.ShimDir)
 	C.rt_set_shim_dir(shims)
 	defer func() { C.rt_set_shim_dir(nil); free(shims) }()
+	pol := cstr(c.Policy)
+	C.rt_set_policy(pol)
+	defer func() { C.rt_set_policy(nil); free(pol) }()
 	cargv := C.malloc(C.size_t(len(argv)+1) * C.size_t(unsafe.Sizeof(uintptr(0))))
 	defer C.free(cargv)
 	slots := unsafe.Slice((**C.char)(cargv), len(argv)+1)
@@ -130,4 +144,11 @@ func CwdKey(cwd string) string {
 	var out [17]C.char
 	C.rt_cwd_key(c, &out[0])
 	return C.GoString(&out[0])
+}
+
+// PolicyLevel runs fps_policy_level.
+func PolicyLevel(text string) int {
+	p := C.CString(text)
+	defer free(p)
+	return int(C.rt_policy_level(p))
 }

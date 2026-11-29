@@ -14,6 +14,9 @@
 static char host_names[8192];
 static int lookups;
 static const char *shim_dir;
+static const char *policy;
+
+void rt_set_policy(const char *text) { policy = text; }
 
 static int test_lookup(const struct fps_ctx *ctx, const char *name) {
     (void)ctx;
@@ -41,6 +44,9 @@ static struct fps_ctx make(const char *path, const char *local, const char *cach
     c.cwd = cwd;
     c.tmp_shared = tmp_shared;
     c.shim_dir = shim_dir;
+    /* No policy: 0.2's behaviour (full), for the tests written before 0.3. */
+    c.policy = policy;
+    c.level = policy ? fps_policy_level(policy) : FPS_LEVEL_FULL;
     c.now = now;
     c.local_exists = fps_path_has;
     c.host_lookup = test_lookup;
@@ -74,3 +80,5 @@ int rt_cache_state(const char *cache_host, const char *cache_none, long long now
 }
 
 void rt_cwd_key(const char *cwd, char *out) { fps_cwd_key(cwd, out); }
+
+int rt_policy_level(const char *text) { return fps_policy_level(text); }

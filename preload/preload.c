@@ -335,6 +335,8 @@ static void make_ctx(struct fps_ctx *ctx, struct ctx_bufs *b, char *const envp[]
     ctx->now = (long long)ts.tv_sec;
     ctx->local_exists = fps_path_has;
     ctx->host_lookup = lookup_on_host;
+    /* Until the policy file is read: 0.2's behaviour. */
+    ctx->level = FPS_LEVEL_FULL;
 }
 
 /* FPS_HOST and the target, or FPS_LOCAL. */

@@ -14,13 +14,14 @@ func TestRoundTrip(t *testing.T) {
 		{Kind: None, Gen: "abc"},
 		{Kind: NoCwd, Path: "/app/x"},
 		{Kind: Fail, Msg: "multi\nline"},
+		{Kind: Denied, Gen: "g", Policy: "gen 1\nlevel listed\nforward git\n", Msg: "level listed"},
 	} {
 		got, err := Decode(r.Encode())
 		if err != nil || got != r {
 			t.Fatalf("%+v -> %+v %v", r, got, err)
 		}
 	}
-	for _, b := range []string{"", "found", "found\n\n\n\n\n", "bogus\n\n\n\n\n\n"} {
+	for _, b := range []string{"", "found", "found\n\n\n\n\n\n", "bogus\n\n\n\n\n\n\n"} {
 		if _, err := Decode([]byte(b)); err == nil {
 			t.Errorf("%q must not decode", b)
 		}
@@ -96,5 +97,26 @@ func TestFitDropsTheFingerprintFirst(t *testing.T) {
 	r.LoginPath = strings.Repeat("/x:", MaxMessage/3+1)
 	if _, err := r.Fit(); err == nil {
 		t.Fatal("an essential field over the limit must be an error")
+	}
+}
+
+func TestPolicy(t *testing.T) {
+	p := Policy{Level: "listed", Forward: []string{"git", "/usr/bin/nvim"}, Local: []string{"sed"}}.WithGen("fp1")
+	text := p.Text()
+	if !strings.HasPrefix(text, "gen "+p.Gen+"\nlevel listed\nforward git\nforward /usr/bin/nvim\nlocal sed\n") {
+		t.Fatalf("%q", text)
+	}
+	if got := ParsePolicy(text + "future x\n\nlevel full\n"); got.Gen != p.Gen || got.Level != "listed" ||
+		strings.Join(got.Forward, ",") != "git,/usr/bin/nvim" || strings.Join(got.Local, ",") != "sed" {
+		t.Fatalf("%+v", got)
+	}
+	if q := p.WithGen("fp2"); q.Gen == p.Gen {
+		t.Fatal("the generation follows the configuration file")
+	}
+	if q := (Policy{Level: "full"}).WithGen("fp1"); q.Gen == p.Gen {
+		t.Fatal("the generation follows the policy")
+	}
+	if ParsePolicy("").Level != "" {
+		t.Fatal("no level")
 	}
 }

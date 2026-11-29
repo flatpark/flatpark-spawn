@@ -208,6 +208,40 @@ int fps_cache_state(const struct fps_ctx *ctx, const char *name, int local) {
     return FPS_CACHE_UNKNOWN;
 }
 
+int fps_policy_has(const char *policy, const char *key, const char *value) {
+    if (!policy || !value || !*value) return 0;
+    size_t kn = strlen(key), vn = strlen(value);
+    for (const char *line = policy; *line;) {
+        const char *eol = strchr(line, '\n');
+        size_t len = eol ? (size_t)(eol - line) : strlen(line);
+        if (len == kn + 1 + vn && strncmp(line, key, kn) == 0 && line[kn] == ' ' &&
+            strncmp(line + kn + 1, value, vn) == 0)
+            return 1;
+        if (!eol) break;
+        line = eol + 1;
+    }
+    return 0;
+}
+
+int fps_policy_level(const char *policy) {
+    static const char *const names[] = {"off", "explicit", "listed", "fallback", "full"};
+    for (int l = FPS_LEVEL_OFF; l <= FPS_LEVEL_FULL; l++)
+        if (fps_policy_has(policy, "level", names[l])) return l;
+    return FPS_LEVEL_EXPLICIT;
+}
+
+/* local: FLATPARK_SPAWN_LOCAL and the policy's local names. */
+static int keeps_local(const struct fps_ctx *ctx, const char *name) {
+    return fps_list_has(ctx->local_list, name) || fps_policy_has(ctx->policy, "local", name);
+}
+
+/* forward: a bare name by name; an absolute path by itself or by its
+ * basename (spawnconf.Effective.Forwards). */
+static int forwards(const struct fps_ctx *ctx, const char *target) {
+    if (fps_policy_has(ctx->policy, "forward", target)) return 1;
+    return target[0] == '/' && fps_policy_has(ctx->policy, "forward", fps_base_name(target));
+}
+
 static int args_private(const struct fps_ctx *ctx, char *const argv[]) {
     if (fps_is_private_path(ctx, ctx->cwd)) return 1;
     for (size_t i = 1; argv && argv[i]; i++)
@@ -215,11 +249,13 @@ static int args_private(const struct fps_ctx *ctx, char *const argv[]) {
     return 0;
 }
 
-static enum fps_route route_name(const struct fps_ctx *ctx, const char *name,
-                                 char *const argv[], const char **target) {
-    if (!fps_valid_name(name) || fps_list_has(ctx->local_list, name)) return FPS_LOCAL;
+/* 0.2's rule for a bare name: the host's, unless the sandbox has it and the
+ * arguments or the directory are sandbox-private, or the host lacks it.
+ * local: whether the sandbox has it, or -1 when not known yet. */
+static enum fps_route host_first(const struct fps_ctx *ctx, const char *name,
+                                 char *const argv[], int local, const char **target) {
     fps_local_exists_fn exists = ctx->local_exists ? ctx->local_exists : fps_path_has;
-    int local = exists(ctx, name);
+    if (local < 0) local = exists(ctx, name);
     /* Arguments only the sandbox can resolve: run it here, if it is here. */
     if (local && args_private(ctx, argv)) return FPS_LOCAL;
     switch (fps_cache_state(ctx, name, local)) {
@@ -238,11 +274,38 @@ static enum fps_route route_name(const struct fps_ctx *ctx, const char *name,
     return FPS_LOCAL;
 }
 
+/* A bare name, by level: explicit keeps it; listed forwards only what
+ * forward names; fallback runs the sandbox's own copy first (forward
+ * names aside); full is host_first. */
+static enum fps_route route_name(const struct fps_ctx *ctx, const char *name,
+                                 char *const argv[], const char **target) {
+    if (!fps_valid_name(name) || keeps_local(ctx, name)) return FPS_LOCAL;
+    int local = -1;
+    switch (ctx->level) {
+    case FPS_LEVEL_LISTED:
+        if (!forwards(ctx, name)) return FPS_LOCAL;
+        break;
+    case FPS_LEVEL_FALLBACK:
+        if (!forwards(ctx, name)) {
+            fps_local_exists_fn exists = ctx->local_exists ? ctx->local_exists : fps_path_has;
+            if ((local = exists(ctx, name))) return FPS_LOCAL;
+        }
+        break;
+    case FPS_LEVEL_FULL:
+        break;
+    default:
+        return FPS_LOCAL;
+    }
+    return host_first(ctx, name, argv, local, target);
+}
+
 enum fps_route fps_route_exec(const struct fps_ctx *ctx, const char *file,
                               char *const argv[], int path_search,
                               const char **target) {
     *target = NULL;
     if (!file || !*file) return FPS_LOCAL;
+    /* Off (the app is meant to have no host access): never. */
+    if (ctx->level <= FPS_LEVEL_OFF) return FPS_LOCAL;
     if (!strchr(file, '/')) return route_name(ctx, file, argv, target);
     /* Relative paths depend on a directory the host may not share. */
     if (file[0] != '/') return FPS_LOCAL;
@@ -251,10 +314,16 @@ enum fps_route fps_route_exec(const struct fps_ctx *ctx, const char *file,
      * whatever way it reached the file (execvp's own search, Python's and
      * bash's candidates, or a path a program found on disk). Where the
      * name stays local the shim runs, and its shim mode finds the
-     * sandbox's copy. */
-    if (fps_in_shim_dir(ctx, file)) return route_name(ctx, fps_base_name(file), argv, target);
+     * sandbox's copy. The shims are the user's own list: at every level
+     * they are routed as at full. */
+    if (fps_in_shim_dir(ctx, file)) {
+        const char *name = fps_base_name(file);
+        if (keeps_local(ctx, name)) return FPS_LOCAL;
+        return host_first(ctx, name, argv, -1, target);
+    }
     if (!path_search && fps_is_path_candidate(ctx, file, argv))
         return route_name(ctx, fps_base_name(file), argv, target);
+    if (ctx->level < FPS_LEVEL_LISTED) return FPS_LOCAL;
     /* An explicit absolute path: the sandbox's own file wins (its loader,
      * `/usr/bin/python3`), sandbox-only locations never leave (`/app/...`),
      * anything else missing here is tried on the host unchanged
@@ -264,6 +333,10 @@ enum fps_route fps_route_exec(const struct fps_ctx *ctx, const char *file,
     if (stat(file, &st) == 0) return FPS_LOCAL;
     if (errno != ENOENT && errno != ENOTDIR) return FPS_LOCAL;
     if (fps_is_sandbox_only_path(ctx, file)) return FPS_LOCAL;
+    /* listed: only what forward names (and local does not). */
+    if (ctx->level == FPS_LEVEL_LISTED &&
+        (!forwards(ctx, file) || keeps_local(ctx, fps_base_name(file))))
+        return FPS_LOCAL;
     *target = file;
     return FPS_HOST;
 }
