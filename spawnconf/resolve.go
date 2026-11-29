@@ -1,7 +1,6 @@
 package spawnconf
 
 import (
-	"path/filepath"
 	"strings"
 )
 
@@ -49,7 +48,7 @@ func Resolve(c Config, appID string) Effective {
 	}
 	local := set(e.Local)
 	for _, f := range app.Forward {
-		if !local[filepath.Base(f)] {
+		if !local[baseName(f)] {
 			e.Forward = append(e.Forward, f)
 		}
 	}
@@ -97,16 +96,21 @@ func contains(list []string, s string) bool {
 
 // Forwards reports whether target is listed under forward: a bare name
 // when the list has that name; an absolute path when the list has that
-// path, or its basename as a name.
+// path (literally: entries are cleaned when parsed, targets are not), or
+// its basename as a name.
 func (e Effective) Forwards(target string) bool {
 	if target == "" {
 		return false
 	}
-	if !strings.HasPrefix(target, "/") {
-		return !strings.ContainsRune(target, '/') && contains(e.Forward, target)
+	if contains(e.Forward, target) {
+		return true
 	}
-	return contains(e.Forward, filepath.Clean(target)) || contains(e.Forward, filepath.Base(target))
+	return strings.HasPrefix(target, "/") && contains(e.Forward, baseName(target))
 }
+
+// baseName is what follows the last '/' (preload/route.c's fps_base_name;
+// unlike filepath.Base, "" for a trailing slash).
+func baseName(path string) string { return path[strings.LastIndexByte(path, '/')+1:] }
 
 // KeepsLocal reports whether name is listed under local (the global list
 // or the app's).
@@ -147,7 +151,7 @@ func (e Effective) Allows(kind Request, target string) bool {
 	abs := strings.HasPrefix(target, "/")
 	name := target
 	if abs {
-		name = filepath.Base(target)
+		name = baseName(target)
 	}
 	switch kind {
 	case ReqExplicit:

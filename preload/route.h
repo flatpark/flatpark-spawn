@@ -15,6 +15,13 @@ enum fps_route { FPS_LOCAL = 0, FPS_HOST = 1 };
 #define FPS_NEG_TTL_LOCAL 60
 #define FPS_NEG_TTL_MISSING 3
 
+/* Levels (spawnconf.Level; DESIGN.md, 级别), from the policy file. */
+#define FPS_LEVEL_OFF 0
+#define FPS_LEVEL_EXPLICIT 1
+#define FPS_LEVEL_LISTED 2
+#define FPS_LEVEL_FALLBACK 3
+#define FPS_LEVEL_FULL 4
+
 /* Results of fps_host_lookup_fn. */
 #define FPS_LOOKUP_HOST 1
 #define FPS_LOOKUP_NONE 0
@@ -33,6 +40,8 @@ struct fps_ctx {
     const char *shim_dir;   /* FLATPARK_SPAWN_SHIMS (absolute), or NULL */
     int tmp_shared;         /* 1 when the app was granted the host's /tmp */
     long long now;          /* seconds, same clock as file mtimes */
+    int level;              /* FPS_LEVEL_*: what the policy file says */
+    const char *policy;     /* the policy file's text ("forward x", "local y" lines), or NULL */
     fps_local_exists_fn local_exists;
     fps_host_lookup_fn host_lookup;
     void *user;
@@ -45,6 +54,17 @@ struct fps_ctx {
 enum fps_route fps_route_exec(const struct fps_ctx *ctx, const char *file,
                               char *const argv[], int path_search,
                               const char **target);
+
+/* The policy file (DESIGN.md, 缓存布局的变化): one field per line,
+ *   gen <generation>
+ *   level <off|explicit|listed|fallback|full>
+ *   forward <name or absolute path>
+ *   local <name>
+ * written by the command after every answer of the host agent. */
+/* The level the text names; FPS_LEVEL_EXPLICIT without a (known) level. */
+int fps_policy_level(const char *policy);
+/* Whether a line "<key> <value>" is in the text. */
+int fps_policy_has(const char *policy, const char *key, const char *value);
 
 /* Building blocks, exported for the tests. */
 int fps_is_private_path(const struct fps_ctx *ctx, const char *path);

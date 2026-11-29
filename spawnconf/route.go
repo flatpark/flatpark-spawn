@@ -276,7 +276,7 @@ func Route(eff Effective, argv []string, cwd string, f Facts) Decision {
 		return routeShim(eff, name, argv, cwd, f)
 	}
 	if !f.PathSearch && f.pathCandidate(file, argv) {
-		return routeName(eff, filepath.Base(file), argv, cwd, f)
+		return routeName(eff, baseName(file), argv, cwd, f)
 	}
 	if eff.Level == Explicit {
 		return Decision{Reason: ReasonExplicit}
@@ -287,7 +287,7 @@ func Route(eff Effective, argv []string, cwd string, f Facts) Decision {
 	if IsSandboxOnlyPath(file, f.TmpShared) {
 		return Decision{Reason: ReasonSandboxOnly}
 	}
-	if eff.Level == Listed && (!eff.Forwards(file) || local(eff, f, filepath.Base(file))) {
+	if eff.Level == Listed && (!eff.Forwards(file) || local(eff, f, baseName(file))) {
 		return Decision{Reason: ReasonNotListed}
 	}
 	return Decision{Where: Host, Target: file, Reason: ReasonMissing}

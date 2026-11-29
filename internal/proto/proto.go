@@ -93,8 +93,11 @@ const (
 	NoCwd Kind = "nocwd"
 	// Fail: anything else; Msg says what.
 	Fail Kind = "error"
-	// Report: the configuration report (shims, check), JSON in Msg.
+	// Report: the configuration report (an app's start, check), JSON in Msg.
 	Report Kind = "report"
+	// Denied: the app's level does not let this request run on the host
+	// (spawnconf.Effective.Allows). The sandbox treats it as None.
+	Denied Kind = "denied"
 )
 
 // Reply is the agent's answer.
@@ -112,14 +115,22 @@ type Reply struct {
 	// Session fingerprints the session helper's environment (EnvHashes),
 	// so that a direct start sends only the variables that differ.
 	Session string
-	Msg     string
+	// Policy is the app's policy, the text of the sandbox's policy file
+	// (Policy.Text), with every reply but Fail.
+	Policy string
+	Msg    string
 }
 
-const fields = 7
+const fields = 8
+
+// policySep stands for the policy text's newlines on the wire (its entries
+// have no control characters: spawnconf rejects them).
+const policySep = "\x1f"
 
 // Encode returns the datagram.
 func (r Reply) Encode() []byte {
-	return []byte(strings.Join([]string{string(r.Kind), r.Gen, r.Path, r.LoginPath, r.Shell, r.Session, r.Msg}, "\n"))
+	pol := strings.ReplaceAll(r.Policy, "\n", policySep)
+	return []byte(strings.Join([]string{string(r.Kind), r.Gen, r.Path, r.LoginPath, r.Shell, r.Session, pol, r.Msg}, "\n"))
 }
 
 // Decode parses a datagram.
@@ -128,9 +139,10 @@ func Decode(b []byte) (Reply, error) {
 	if len(parts) != fields {
 		return Reply{}, errors.New("malformed agent reply")
 	}
-	r := Reply{Kind: Kind(parts[0]), Gen: parts[1], Path: parts[2], LoginPath: parts[3], Shell: parts[4], Session: parts[5], Msg: parts[6]}
+	r := Reply{Kind: Kind(parts[0]), Gen: parts[1], Path: parts[2], LoginPath: parts[3], Shell: parts[4], Session: parts[5],
+		Policy: strings.ReplaceAll(parts[6], policySep, "\n"), Msg: parts[7]}
 	switch r.Kind {
-	case Found, None, NoCwd, Fail, Report:
+	case Found, None, NoCwd, Fail, Report, Denied:
 		return r, nil
 	}
 	return Reply{}, errors.New("unknown agent reply " + parts[0])
