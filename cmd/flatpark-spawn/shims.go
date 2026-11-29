@@ -18,9 +18,10 @@ import (
 	"github.com/flatpark/flatpark-spawn/spawnconf"
 )
 
-// shimsTimeout bounds making the shims at app start: past it the app
-// starts with the shims it had.
-const shimsTimeout = 2 * time.Second
+// probeTimeout bounds enable.sh's round trip at app start (it may run the
+// login shell to resolve shims): past it the app starts with the policy
+// and the shims it had.
+const probeTimeout = 5 * time.Second
 
 // checkTimeout bounds `check` (it may run the login shell).
 const checkTimeout = 30 * time.Second
@@ -86,11 +87,12 @@ func shimName() (string, bool) {
 	return "", false
 }
 
-// runShim runs NAME through its shim (DESIGN.md, shim): in the sandbox when
-// the name is in FLATPARK_SPAWN_LOCAL, or when the arguments or the working
-// directory are sandbox-private and the sandbox has the command (the
-// preload library's rule); otherwise on the host, falling back to the
-// sandbox's own copy when the host has none.
+// runShim runs NAME through its shim (DESIGN.md, shim): in the sandbox at
+// level off, when the name is local (FLATPARK_SPAWN_LOCAL or the policy's
+// local), or when the arguments or the working directory are
+// sandbox-private and the sandbox has the command (the preload library's
+// rule); otherwise on the host at any level, falling back to the sandbox's
+// own copy when the host has none (or denies it).
 func runShim(name string, args []string) int {
 	argv0 := os.Args[0]
 	if strings.ContainsRune(argv0, '/') {
@@ -122,7 +124,8 @@ func runShim(name string, args []string) int {
 		errorf("%s: %v", p, err)
 		return 126
 	}
-	if listed(os.Getenv(names.Env("LOCAL")), name) {
+	eff := sandbox.CurrentPolicy()
+	if eff.Level == spawnconf.Off || eff.KeepsLocal(name) || listed(os.Getenv(names.Env("LOCAL")), name) {
 		return local()
 	}
 	if spawnconf.ArgsPrivate(cwd(), args, sandbox.TmpShared("/.flatpak-info")) {
@@ -130,7 +133,7 @@ func runShim(name string, args []string) int {
 			return local()
 		}
 	}
-	reply, err := hostRun(name, argv0, args)
+	reply, err := hostRun(name, argv0, args, agent.ViaShim)
 	if err == nil && reply.Kind == proto.NoCwd {
 		if _, ok := sandbox.LocalPath(name); !ok {
 			errorf("working directory %s does not exist on the host", reply.Path)
@@ -140,91 +143,111 @@ func runShim(name string, args []string) int {
 	return local()
 }
 
-// askReport runs the agent in mode (shims or check) for the current
-// directory and returns its report, within timeout. The host side's stdin
-// and stdout are /dev/null; its stderr is ours.
-func askReport(mode string, timeout time.Duration) (spawnconf.Report, error) {
+// askReport runs the agent in mode (probe or check) for the current
+// directory and returns its answer, within timeout; a Report's JSON is
+// decoded. The host side's stdin and stdout are /dev/null; its stderr is
+// ours. started tells whether HostCommand ran the agent at all (false: no
+// permission, or no session bus).
+func askReport(mode string, timeout time.Duration) (rep spawnconf.Report, reply proto.Reply, started bool, err error) {
 	type result struct {
-		rep spawnconf.Report
-		err error
+		reply proto.Reply
+		err   error
 	}
 	done := make(chan result, 1)
-	var running *sandbox.Running
-	started := make(chan *sandbox.Running, 1)
+	running := make(chan *sandbox.Running, 1)
+	null, err := os.OpenFile(os.DevNull, os.O_RDWR, 0)
+	if err != nil {
+		return rep, reply, false, err
+	}
+	defer null.Close()
+	n := int(null.Fd())
+	r, err := sandbox.Start(sandbox.Call{Mode: mode, Args: []string{cwd()}, Stdio: [3]int{n, n, 2}})
+	if err != nil {
+		return rep, reply, false, err
+	}
+	running <- r
 	go func() {
-		null, err := os.OpenFile(os.DevNull, os.O_RDWR, 0)
-		if err != nil {
-			done <- result{err: err}
-			return
-		}
-		defer null.Close()
-		n := int(null.Fd())
-		r, err := sandbox.Start(sandbox.Call{Mode: mode, Args: []string{cwd()}, Stdio: [3]int{n, n, 2}})
-		if err != nil {
-			done <- result{err: err}
-			return
-		}
-		started <- r
 		reply, err := r.Reply()
 		r.Done()
-		switch {
-		case err != nil:
-			done <- result{err: err}
-		case reply.Kind == proto.Report:
-			rep, err := spawnconf.DecodeReport(reply.Msg)
-			done <- result{rep, err}
-		case reply.Kind == proto.Fail:
-			done <- result{err: errors.New(reply.Msg)}
-		default:
-			done <- result{err: fmt.Errorf("unexpected agent reply %q", reply.Kind)}
-		}
+		done <- result{reply, err}
 	}()
 	select {
 	case res := <-done:
-		return res.rep, res.err
+		reply, err = res.reply, res.err
 	case <-time.After(timeout):
-		select {
-		case running = <-started:
-			running.Close() // HostCommand ends the host side with the connection
-		default:
-		}
-		return spawnconf.Report{}, fmt.Errorf("no answer from the host within %v", timeout)
+		(<-running).Close() // HostCommand ends the host side with the connection
+		return rep, reply, true, fmt.Errorf("no answer from the host within %v", timeout)
 	}
+	switch {
+	case err != nil:
+	case reply.Kind == proto.Report:
+		rep, err = spawnconf.DecodeReport(reply.Msg)
+	case reply.Kind == proto.Fail:
+		err = errors.New(reply.Msg)
+	default:
+		err = fmt.Errorf("unexpected agent reply %q", reply.Kind)
+	}
+	return rep, reply, true, err
 }
 
-// makeShims is enable.sh's --x-shims DIR: DIR becomes the set of links for
-// the configured shims the host has. The links point at the command as
-// enable.sh ran it (os.Args[0], the extension's path). Any failure leaves
-// DIR as it was; enable.sh goes on either way.
-func makeShims(args []string) int {
-	if len(args) != 1 || !filepath.IsAbs(args[0]) {
-		errorf("%s needs an absolute directory", names.ModeShims)
-		return 2
+// probe is enable.sh's --x-probe [CACHE], the one round trip at app start:
+// may this app use HostCommand, at which level, and with which shims. It
+// writes the policy file and makes CACHE/shims: one link per configured
+// shim the host has, pointing at the command as enable.sh ran it
+// (os.Args[0], the extension's path). Exit 0: set flatpark-spawn up;
+// 1: do nothing, silently (no permission, or level off).
+//
+// When the agent ran but did not answer in time, or failed, the app starts
+// with the policy and the shims it had. A configuration error keeps the
+// old shims too: one typo should not make them vanish.
+func probe(args []string) int {
+	cacheDir := ""
+	if len(args) == 1 && filepath.IsAbs(args[0]) {
+		cacheDir = filepath.Clean(args[0])
 	}
+	cache := sandbox.Cache{Dir: cacheDir}
+	shims := ""
+	if cacheDir != "" {
+		shims = filepath.Join(cacheDir, names.ShimDir)
+	}
+	rep, reply, started, err := askReport(agent.ModeProbe, probeTimeout)
+	if !started {
+		return 1
+	}
+	if err != nil {
+		if p, ok := sandbox.ReadPolicy(cacheDir); ok && p.Level == string(spawnconf.Off) {
+			return 1
+		}
+		errorf("%v; starting with the previous settings", err)
+		return 0
+	}
+	cache.StorePolicy(reply.Policy)
 	target := os.Args[0]
 	if !filepath.IsAbs(target) {
 		target = filepath.Join(names.Mount, "bin", names.Name)
 	}
-	rep, err := askReport(agent.ModeShims, shimsTimeout)
-	if err != nil {
-		errorf("shims not updated: %v", err)
+	if rep.Level == spawnconf.Off {
+		if shims != "" {
+			_ = sandbox.WriteShims(shims, target, nil)
+		}
 		return 1
 	}
 	if len(rep.Errors) > 0 {
 		for _, e := range rep.Errors {
 			errorf("%s", e)
 		}
-		errorf("configuration not used, shims not updated (see %s check)", names.Name)
-		return 1
+		errorf("configuration not used (level %s meanwhile), shims not updated (see %s check)", rep.Level, names.Name)
+		return 0
 	}
 	for _, s := range rep.Shims {
 		if s.Path == "" {
 			errorf("shim %s: not found in the host path (checked: %s); not created", s.Name, strings.Join(s.Checked, ":"))
 		}
 	}
-	if err := sandbox.WriteShims(args[0], target, rep.Found()); err != nil {
-		errorf("shims not updated: %v", err)
-		return 1
+	if shims != "" {
+		if err := sandbox.WriteShims(shims, target, rep.Found()); err != nil {
+			errorf("shims not updated: %v", err)
+		}
 	}
 	return 0
 }
@@ -234,11 +257,12 @@ func makeShims(args []string) int {
 func check() int {
 	home := os.Getenv("HOME")
 	if _, err := os.Stat("/.flatpak-info"); err == nil {
-		rep, err := askReport(agent.ModeCheck, checkTimeout)
+		rep, reply, _, err := askReport(agent.ModeCheck, checkTimeout)
 		if err != nil {
 			errorf("check: %v", err)
 			return 1
 		}
+		sandbox.CacheFromEnv().RecordReply("", reply)
 		sb := &spawnconf.AppShims{Dir: sandbox.ShimDir()}
 		sb.Names, sb.Missing = sandbox.ShimNames(sb.Dir)
 		sb.Missing = !sb.Missing
@@ -248,5 +272,5 @@ func check() int {
 	cfg, exists, loadErr := spawnconf.Load(file, home)
 	dir := cwd()
 	s := &agent.Search{LP: agent.NewLoginPath(os.Getenv, agent.CacheDir(os.Getenv), dir), Cfg: cfg}
-	return spawnconf.Render(os.Stdout, s.Report(file, exists, loadErr), home, nil)
+	return spawnconf.Render(os.Stdout, s.Report(file, exists, loadErr, cfg.Shims), home, nil)
 }

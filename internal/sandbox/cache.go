@@ -43,6 +43,8 @@ const MaxDirs = 256
 //	                           a different one empties host/ and none/
 //	<dir>/d/<key>/env          login PATH (for this cwd) and shell
 //	<dir>/session              fingerprint of the host session's environment
+//	<dir>/policy               the app's policy (policy.go); a new generation
+//	                           there empties <dir>/d
 //
 // <key> is agent.Key of the physical working directory (getcwd), the same
 // value preload/route.c computes. <dir> is $XDG_RUNTIME_DIR/app/$FLATPAK_ID/
@@ -87,15 +89,22 @@ func (c Cache) NoneDir() string { return filepath.Join(c.CwdDir(), names.CacheNo
 // Record stores one answer from the host.
 func (c Cache) Record(name string, onHost bool, gen string) { c.record(name, onHost, gen, "") }
 
-// RecordReply stores an agent reply about name.
+// RecordReply stores an agent reply about name ("": a reply about no
+// name, only its policy). Denied is "the host has no such command".
 func (c Cache) RecordReply(name string, r proto.Reply) {
+	// The policy first: a new generation empties the cache, and this
+	// answer's entry must survive that.
+	c.StorePolicy(r.Policy)
+	if name == "" {
+		return
+	}
 	switch r.Kind {
 	case proto.Found:
 		c.record(name, true, r.Gen, r.Path)
 		if r.LoginPath != "" && c.usable() {
 			c.store(filepath.Join(c.CwdDir(), "env"), r.LoginPath+"\n"+r.Shell+"\n")
 		}
-	case proto.None:
+	case proto.None, proto.Denied:
 		c.record(name, false, r.Gen, "")
 	}
 	if r.Session != "" && c.usable() {
@@ -124,7 +133,10 @@ type Hit struct {
 	Session map[string]string
 }
 
-// Lookup returns a positive answer for this cwd younger than PosTTL.
+// Lookup returns a positive answer for this cwd younger than PosTTL, made
+// under the policy in force: an entry of another policy generation (the
+// configuration changed, and some answer of the agent since brought the
+// new policy) is no hit, and the command goes through the agent.
 func (c Cache) Lookup(name string) (Hit, bool) {
 	if !c.usable() || !ValidName(name) || c.Now == nil {
 		return Hit{}, false
@@ -139,6 +151,11 @@ func (c Cache) Lookup(name string) (Hit, bool) {
 	}
 	path, err := os.ReadFile(entry)
 	if err != nil || !filepath.IsAbs(string(path)) || filepath.Base(string(path)) != name {
+		return Hit{}, false
+	}
+	gen, err := os.ReadFile(filepath.Join(c.CwdDir(), "gen"))
+	pol, ok := ReadPolicy(c.Dir)
+	if err != nil || !ok || pol.Gen == "" || !strings.HasSuffix(string(gen), "."+pol.Gen) {
 		return Hit{}, false
 	}
 	env, err := os.ReadFile(filepath.Join(c.CwdDir(), "env"))

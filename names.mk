@@ -21,7 +21,10 @@ COMPAT_NAME := host-spawn
 CACHE_CWD   := d
 CACHE_HOST  := host
 CACHE_NONE  := none
-# Shims, made by enable.sh at app start next to the cache:
+# The app's policy (level, forward, local), written next to the cache after
+# every answer of the host agent; the preload library reads it.
+CACHE_POLICY := policy
+# Shims, made at app start (enable.sh's probe) next to the cache:
 # $XDG_RUNTIME_DIR/app/$FLATPAK_ID/$(NAME)/$(SHIM_DIR)/<name>.
 SHIM_DIR    := shims
 # Host-side login PATH cache (one file per working directory), below the
@@ -30,10 +33,10 @@ HOST_PATH_CACHE := login-path.d
 
 # Internal protocol between the preload library, the command and its host
 # agent. Not a user interface.
+# enable.sh's one round trip at app start: permission, policy, shims.
 MODE_PROBE  := --x-probe
 MODE_EXEC   := --x-exec
 MODE_LOOKUP := --x-lookup
 MODE_SHELL  := --x-shell
 MODE_SOCKET := --x-socket
-MODE_SHIMS  := --x-shims
 MODE_AGENT  := --x-agent

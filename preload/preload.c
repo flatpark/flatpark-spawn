@@ -2,13 +2,15 @@
  * (enable.sh) only after the app was found to hold
  * --talk-name=org.freedesktop.Flatpak; without that nothing loads it.
  *
- * - exec family and posix_spawn family: route.c decides; a host exec
+ * - exec family and posix_spawn family: route.c decides, by the app's
+ *   level and lists from the policy file (load_policy); a host exec
  *   becomes an exec of the flatpark-spawn command, which runs it through
- *   HostCommand.
+ *   HostCommand. Below level listed only shims are routed.
  * - bash's command_not_found_handle, exported as an environment function,
  *   covers commands bash looks up itself (`sh -c name`).
  * - socket/socketpair: a family the sandbox's seccomp filter refuses
- *   (AF_VSOCK, ...) is created on the host and the fd passed back.
+ *   (AF_VSOCK, ...) is created on the host and the fd passed back, from
+ *   level listed up.
  *
  * Not hooked on purpose: fexecve/execveat (an fd of a sandbox file has no
  * host meaning), access/stat/open (no host OS fallback in this version). */
@@ -335,8 +337,113 @@ static void make_ctx(struct fps_ctx *ctx, struct ctx_bufs *b, char *const envp[]
     ctx->now = (long long)ts.tv_sec;
     ctx->local_exists = fps_path_has;
     ctx->host_lookup = lookup_on_host;
-    /* Until the policy file is read: 0.2's behaviour. */
-    ctx->level = FPS_LEVEL_FULL;
+}
+
+/* ---- the policy file ----
+ *
+ * <cache>/policy (route.h) says the app's level and lists; the command
+ * rewrites it (a new file, renamed over the old) after every answer of the
+ * host agent. It is read again only when it changed: stat, and compare
+ * device, inode, size and mtime with what was read last. What was read
+ * last is kept in policy_cache, which every thread of the process (and a
+ * vfork child, which shares the memory) may read and write at once, without
+ * locks: a sequence counter, odd while one writer fills it in (a writer
+ * claims it with a compare-and-swap; when that fails it just does not
+ * publish). A reader copies the text out and keeps the copy only if the
+ * counter was even and unchanged around it, else it reads the file itself.
+ * A writer that dies half-way (a vfork child killed) leaves the counter
+ * odd: every later call reads the file, which costs a few microseconds and
+ * is otherwise the same. Only async-signal-safe calls: stat, open, read,
+ * fstat, close, and the atomic builtins. */
+struct policy_key {
+    dev_t dev;
+    ino_t ino;
+    off_t size;
+    long long sec, nsec;
+};
+
+static struct {
+    unsigned seq;
+    int valid;
+    struct policy_key key;
+    int level;
+    size_t len;
+    char text[FPS_POLICY_MAX];
+} policy_cache;
+
+static void policy_key_of(const struct stat *st, struct policy_key *k) {
+    memset(k, 0, sizeof(*k));
+    k->dev = st->st_dev;
+    k->ino = st->st_ino;
+    k->size = st->st_size;
+    k->sec = (long long)st->st_mtim.tv_sec;
+    k->nsec = (long long)st->st_mtim.tv_nsec;
+}
+
+static int policy_key_eq(const struct policy_key *a, const struct policy_key *b) {
+    return a->dev == b->dev && a->ino == b->ino && a->size == b->size && a->sec == b->sec &&
+           a->nsec == b->nsec;
+}
+
+/* Reads the policy into buf (FPS_POLICY_MAX bytes); returns buf, or NULL
+ * when there is none to read (no cache directory, no file yet, too large),
+ * which is level explicit. */
+static const char *load_policy(char *const envp[], char *buf, int *level) {
+    *level = FPS_LEVEL_EXPLICIT;
+    const char *cache = env_get(envp, FPS_ENV("CACHE"));
+    if (!cache || cache[0] != '/') return NULL;
+    char path[4096];
+    size_t pos = 0;
+    if (fps_append(path, sizeof(path), &pos, cache, strlen(cache)) < 0 ||
+        fps_append(path, sizeof(path), &pos, "/" FPS_CACHE_POLICY, strlen("/" FPS_CACHE_POLICY)) < 0)
+        return NULL;
+    struct stat st;
+    if (stat(path, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size >= FPS_POLICY_MAX) return NULL;
+    struct policy_key k;
+    policy_key_of(&st, &k);
+
+    unsigned s1 = __atomic_load_n(&policy_cache.seq, __ATOMIC_ACQUIRE);
+    if (!(s1 & 1) && policy_cache.valid && policy_key_eq(&policy_cache.key, &k)) {
+        size_t len = policy_cache.len;
+        int lvl = policy_cache.level;
+        if (len < FPS_POLICY_MAX) {
+            memcpy(buf, policy_cache.text, len);
+            buf[len] = '\0';
+            __atomic_thread_fence(__ATOMIC_ACQUIRE);
+            if (__atomic_load_n(&policy_cache.seq, __ATOMIC_RELAXED) == s1) {
+                *level = lvl;
+                return buf;
+            }
+        }
+    }
+
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return NULL;
+    ssize_t n;
+    size_t len = 0;
+    while (len < FPS_POLICY_MAX - 1 &&
+           ((n = read(fd, buf + len, FPS_POLICY_MAX - 1 - len)) > 0 || (n < 0 && errno == EINTR)))
+        if (n > 0) len += (size_t)n;
+    /* The key of what was read: the file may have been replaced since stat. */
+    int ok = fstat(fd, &st) == 0 && st.st_size < FPS_POLICY_MAX && (size_t)st.st_size == len;
+    close(fd);
+    if (!ok) return NULL;
+    buf[len] = '\0';
+    policy_key_of(&st, &k);
+    *level = fps_policy_level(buf);
+
+    unsigned s = __atomic_load_n(&policy_cache.seq, __ATOMIC_RELAXED);
+    if (!(s & 1) && __atomic_compare_exchange_n(&policy_cache.seq, &s, s + 1, 0, __ATOMIC_ACQUIRE,
+                                                __ATOMIC_RELAXED)) {
+        __atomic_thread_fence(__ATOMIC_RELEASE);
+        policy_cache.key = k;
+        policy_cache.level = *level;
+        policy_cache.len = len;
+        memcpy(policy_cache.text, buf, len + 1);
+        policy_cache.valid = 1;
+        __atomic_store_n(&policy_cache.seq, s + 2, __ATOMIC_RELEASE);
+    }
+    return buf;
 }
 
 /* FPS_HOST and the target, or FPS_LOCAL. */
@@ -344,9 +451,20 @@ static enum fps_route decide(const char *file, char *const argv[], char *const e
                              int path_search, const char **target) {
     *target = NULL;
     if (!active_in(envp)) return FPS_LOCAL;
+    char policy[FPS_POLICY_MAX];
+    int level;
+    const char *pol = load_policy(envp, policy, &level);
     struct fps_ctx ctx;
+    /* Below listed only a shim is routed (fps_route_exec): spare the rest. */
+    if (level < FPS_LEVEL_LISTED) {
+        memset(&ctx, 0, sizeof(ctx));
+        ctx.shim_dir = env_get(envp, FPS_ENV("SHIMS"));
+        if (level == FPS_LEVEL_OFF || !fps_in_shim_dir(&ctx, file)) return FPS_LOCAL;
+    }
     struct ctx_bufs bufs;
     make_ctx(&ctx, &bufs, envp);
+    ctx.level = level;
+    ctx.policy = pol;
     enum fps_route r = fps_route_exec(&ctx, file, argv, path_search, target);
     if (debug()) {
         const char *parts[] = {FPS_NAME ": ", file ? file : "(null)",
@@ -546,10 +664,22 @@ static int delegate_socket(int domain, int type, int protocol, int *fds, size_t 
     return result;
 }
 
+/* Sockets are delegated where execs are routed: from level listed up. */
+static int delegates_sockets(void) {
+    char policy[FPS_POLICY_MAX];
+    int level;
+    load_policy(NULL, policy, &level);
+    return level >= FPS_LEVEL_LISTED;
+}
+
 EXPORT int socket(int domain, int type, int protocol) {
     resolve();
     int fd = real_socket(domain, type, protocol);
     if (fd >= 0 || errno != EAFNOSUPPORT || !active()) return fd;
+    if (!delegates_sockets()) {
+        errno = EAFNOSUPPORT;
+        return -1;
+    }
     int out;
     if (delegate_socket(domain, type, protocol, &out, 1) < 0) {
         errno = EAFNOSUPPORT;
@@ -562,6 +692,10 @@ EXPORT int socketpair(int domain, int type, int protocol, int sv[2]) {
     resolve();
     int r = real_socketpair(domain, type, protocol, sv);
     if (r == 0 || errno != EAFNOSUPPORT || !active()) return r;
+    if (!delegates_sockets()) {
+        errno = EAFNOSUPPORT;
+        return -1;
+    }
     if (delegate_socket(domain, type, protocol, sv, 2) < 0) {
         errno = EAFNOSUPPORT;
         return -1;

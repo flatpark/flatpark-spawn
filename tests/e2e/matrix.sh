@@ -37,6 +37,10 @@ expect() {
 
 CFG=${CFG:?run.sh sets CFG}
 INC=${INC:?run.sh sets INC}
+# The configuration every check here starts from: level full (0.2), so
+# that the 0.2 matrix keeps its meaning under 0.3 (whose default is
+# fallback). levels.sh covers the levels.
+BASECFG=${BASECFG:?run.sh sets BASECFG}
 
 # expect_rc NAME RC CMD...: exit code only.
 expect_rc() {
@@ -395,9 +399,9 @@ case $v in ?*) ok "host-spawn -version ($v)" ;; *) bad "host-spawn -version" "em
 expect "host-spawn without a command opens \$SHELL" "host-shell-ok" sh -c 'echo "echo host-shell-ok; exit" | host-spawn -no-pty'
 
 # ---- without the permission ----
-# FLATPARK_SPAWN_CONFIG is the e2e's own (finish-args, see run.sh), not
-# enable.sh's.
-out=$(flatpak run --no-talk-name=org.freedesktop.Flatpak "$APP" sh -c 'env' 2>"$T/err" | grep -v '^FLATPARK_SPAWN_CONFIG=')
+# FLATPARK_SPAWN_CONFIG and FLATPARK_SPAWN_STATE are the e2e's own
+# (finish-args, see run.sh), not enable.sh's.
+out=$(flatpak run --no-talk-name=org.freedesktop.Flatpak "$APP" sh -c 'env' 2>"$T/err" | grep -v '^FLATPARK_SPAWN_\(CONFIG\|STATE\)=')
 if ! printf '%s\n' "$out" | grep -qE '^(FLATPARK_SPAWN_|LD_PRELOAD=|ZYPAK_LD_PRELOAD=|BASH_FUNC_)' && [ ! -s "$T/err" ]; then
     ok "no permission: no FLATPARK_SPAWN_*, LD_PRELOAD, BASH_FUNC_*; no output"
 else
@@ -451,10 +455,13 @@ fi
 # ---- the host configuration (config.yaml) and shims ----
 # The agent reads $CFG, a file of the e2e's own: the test apps carry
 # FLATPARK_SPAWN_CONFIG pointing at it (run.sh), so no check reads or
-# writes the user's ~/.config/flatpark-spawn. Up to here there is no such
-# file (0.1's behaviour); it is removed again at the end of this section.
-# $INC is a host directory only include_path names (fps-test-incl).
-setcfg() { printf '%s\n' "$@" >"$CFG"; }
+# writes the user's ~/.config/flatpark-spawn. Up to here it is only
+# $BASECFG (level full, 0.2's behaviour); it is that again at the end of
+# this section. $INC is a host directory only include_path names
+# (fps-test-incl).
+setcfg() { printf '%s\n' "$BASECFG" "$@" >"$CFG"; }
+# A file exactly as given (the checks of errors and their lines).
+rawcfg() { printf '%s\n' "$@" >"$CFG"; }
 # A name no one has: the agent answers it, which is the next query after a
 # change of the file; the sandbox's caches start over from there.
 query() { echo "$P spawnp fps-test-query-$$-$1 >/dev/null 2>&1;"; }
@@ -546,7 +553,8 @@ host_ok_rc "use_login_shell_path: false: a command only the login PATH has is no
 # instance forwards fps-test-hostonly, the file changes meanwhile, a query,
 # and the same name no longer goes to the host.
 nocfg_and_go=$WORK/config/go
-rm -f "$CFG" "$nocfg_and_go"
+setcfg
+rm -f "$nocfg_and_go"
 flatpak run --filesystem="$WORK/config:ro" "$APP" sh -c "$P execvp fps-test-hostonly
     while [ ! -e '$nocfg_and_go' ]; do sleep 0.1; done
     $(query 2) $P execvp fps-test-hostonly; echo rc=\$?" >"$T/live" 2>"$T/err" &
@@ -563,8 +571,9 @@ fi
 rm -f "$nocfg_and_go"
 
 # An error in the file: check names the line and fails; forwarding goes on
-# as without the file, with a warning.
-setcfg "include_paths: [/opt/x]"
+# as without the file, with a warning. (Without default: or apps: in it, so
+# the defaults; levels.sh has the other case.)
+rawcfg "include_paths: [/opt/x]"
 run "$SPAWN" check >"$T/out" 2>"$T/err"
 rc=$?
 if [ "$rc" = 1 ] && grep -q "config.yaml:1: unknown key \"include_paths\" (did you mean include_path?)" "$T/out"; then
@@ -572,7 +581,7 @@ if [ "$rc" = 1 ] && grep -q "config.yaml:1: unknown key \"include_paths\" (did y
 else
     bad "check with an error" "exit $rc" "$(head -c 400 "$T/out")" "stderr: $(head -c 300 "$T/err")"
 fi
-setcfg "shims: [a, b" "exclude_path: [~/.local/bin]"
+rawcfg "shims: [a, b" "exclude_path: [~/.local/bin]"
 got=$(run sh -c "$(query 3) exec $P execvp fps-test-hostonly" 2>"$T/err")
 if [ "$got" = host-only-ok ] && grep -q "ignoring the configuration" "$T/err"; then
     ok "config.yaml with a YAML syntax error: forwarded as without the file (its exclude_path ignored), with a warning"
@@ -586,9 +595,9 @@ else
     bad "check: syntax error" "$(head -c 400 "$T/out")"
 fi
 
-# Back to no file: the next app start removes the shims and leaves PATH.
-rm -f "$CFG"
-expect "no config.yaml again: no shim directory, PATH as without flatpark-spawn's shims" "none" \
+# Back to no shims: the next app start removes them and leaves PATH.
+setcfg
+expect "no shims configured again: no shim directory, PATH as without flatpark-spawn's shims" "none" \
     sh -c '[ -e "$FLATPARK_SPAWN_SHIMS" ] && echo "exists" || case :$PATH: in *:"$FLATPARK_SPAWN_SHIMS":*) echo "in PATH" ;; *) echo none ;; esac'
 
 echo "-- $APP: $pass ok, $failed failed, $skipped skipped"

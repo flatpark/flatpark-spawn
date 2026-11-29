@@ -19,11 +19,11 @@ import (
 
 	"github.com/flatpark/flatpark-spawn/internal/agent"
 	"github.com/flatpark/flatpark-spawn/internal/cli"
-	"github.com/flatpark/flatpark-spawn/internal/hostcmd"
 	"github.com/flatpark/flatpark-spawn/internal/names"
 	"github.com/flatpark/flatpark-spawn/internal/proto"
 	"github.com/flatpark/flatpark-spawn/internal/pty"
 	"github.com/flatpark/flatpark-spawn/internal/sandbox"
+	"github.com/flatpark/flatpark-spawn/spawnconf"
 )
 
 // exitNotFound is what a shell returns for a command it cannot find.
@@ -44,7 +44,7 @@ func main() {
 		case names.ModeAgent:
 			os.Exit(agent.Run(os.Args[2:]))
 		case names.ModeProbe:
-			os.Exit(probe())
+			os.Exit(probe(os.Args[2:]))
 		case names.ModeExec:
 			os.Exit(forwardExec(os.Args[2:]))
 		case names.ModeShell:
@@ -53,8 +53,6 @@ func main() {
 			os.Exit(lookup(os.Args[2:]))
 		case names.ModeSocket:
 			os.Exit(socketHelper(os.Args[2:]))
-		case names.ModeShims:
-			os.Exit(makeShims(os.Args[2:]))
 		}
 	}
 	if len(os.Args) == 2 && os.Args[1] == "check" && cli.KindOf(os.Args[0]) == cli.Ours {
@@ -81,45 +79,13 @@ func hostEnv() map[string]string {
 // keyed its decision on, and the one the login PATH is taken in.
 func cwd() string { return sandbox.Getwd() }
 
-// probe: can this app use HostCommand at all? Silent; enable.sh decides on
-// the exit code.
-func probe() int {
-	c, err := hostcmd.Connect()
-	if err != nil {
-		return 1
-	}
-	defer c.Close()
-	null, err := os.OpenFile(os.DevNull, os.O_RDWR, 0)
-	if err != nil {
-		return 1
-	}
-	defer null.Close()
-	n := int(null.Fd())
-	pid, err := c.Start("/", []string{"true"}, map[uint32]int{0: n, 1: n, 2: n}, nil, 0)
-	if err != nil {
-		return 1
-	}
-	done := make(chan syscall.WaitStatus, 1)
-	go func() {
-		ws, _ := c.Wait(pid)
-		done <- ws
-	}()
-	select {
-	case ws := <-done:
-		if ws.Exited() && ws.ExitStatus() == 0 {
-			return 0
-		}
-	case <-time.After(5 * time.Second):
-	}
-	return 1
-}
-
 // hostRun runs target on the host for the forwarding paths (the preload
-// library's exec and bash's command_not_found_handle): directly from a
-// fresh cache entry, else through the agent. It does not return when the
-// command ran (this process then ends as the host process did); otherwise
-// it returns why it did not, with our terminal restored.
-func hostRun(target, argv0 string, rest []string) (proto.Reply, error) {
+// library's exec, bash's command_not_found_handle, shims): directly from a
+// fresh cache entry, else through the agent, as a request of kind via
+// (agent.Via*). It does not return when the command ran (this process then
+// ends as the host process did); otherwise it returns why it did not, with
+// our terminal restored.
+func hostRun(target, argv0 string, rest []string, via string) (proto.Reply, error) {
 	bare := !strings.ContainsRune(target, '/')
 	cache := sandbox.CacheFromEnv()
 	dir, env := cwd(), hostEnv()
@@ -150,6 +116,7 @@ func hostRun(target, argv0 string, rest []string) (proto.Reply, error) {
 		Stdio: stdio,
 		Extra: extra,
 		Ctty:  ctty,
+		Via:   via,
 	})
 	if err != nil {
 		term.Finish()
@@ -164,6 +131,8 @@ func hostRun(target, argv0 string, rest []string) (proto.Reply, error) {
 	}
 	if bare {
 		cache.RecordReply(target, reply)
+	} else {
+		cache.RecordReply("", reply)
 	}
 	if reply.Kind == proto.Found {
 		waitAndExit(r, term)
@@ -205,12 +174,12 @@ func forwardExec(args []string) int {
 		errorf("%s: %s", target, why)
 		return exitNotFound
 	}
-	reply, err := hostRun(target, argv0, rest)
+	reply, err := hostRun(target, argv0, rest, agent.ViaAuto)
 	if err != nil {
 		return local(err.Error())
 	}
 	switch reply.Kind {
-	case proto.None:
+	case proto.None, proto.Denied:
 		if !strings.ContainsRune(target, '/') {
 			return local("command not found")
 		}
@@ -222,15 +191,24 @@ func forwardExec(args []string) int {
 }
 
 // forwardShell is bash's command_not_found_handle: SHELL CMD ARGS... The
-// shell has already failed to find CMD in the sandbox.
+// shell has already failed to find CMD in the sandbox. Whether to ask the
+// host is the app's level (spawnconf.Route of a name the sandbox lacks):
+// not at explicit, only what forward names at listed.
 func forwardShell(args []string) int {
 	if len(args) < 2 {
 		return exitNotFound
 	}
 	shell, name, rest := args[0], args[1], args[2:]
-	if sandbox.ValidName(name) && !listed(os.Getenv(names.Env("LOCAL")), name) {
-		if reply, err := hostRun(name, name, rest); err == nil && reply.Kind == proto.NoCwd {
-			errorf("working directory %s does not exist on the host", reply.Path)
+	if sandbox.ValidName(name) {
+		d := spawnconf.Route(sandbox.CurrentPolicy(), args[1:], cwd(), spawnconf.Facts{
+			File: name, PathSearch: true, EnvLocal: os.Getenv(names.Env("LOCAL")),
+			SandboxHas: func(string) bool { return false },
+			HostHas:    func(string) bool { return true }, // hostRun asks
+		})
+		if d.Where == spawnconf.Host {
+			if reply, err := hostRun(name, name, rest, agent.ViaAuto); err == nil && reply.Kind == proto.NoCwd {
+				errorf("working directory %s does not exist on the host", reply.Path)
+			}
 		}
 	}
 	fmt.Fprintf(os.Stderr, "%s: %s: command not found\n", shell, name)
@@ -264,6 +242,7 @@ func lookup(args []string) int {
 		Mode:  agent.ModeLookup,
 		Args:  []string{cwd(), args[0]},
 		Stdio: stdio,
+		Via:   agent.ViaAuto,
 	})
 	if err != nil {
 		return 2
@@ -277,7 +256,7 @@ func lookup(args []string) int {
 	switch reply.Kind {
 	case proto.Found:
 		return 0
-	case proto.None:
+	case proto.None, proto.Denied:
 		return 1
 	}
 	return 2
@@ -365,7 +344,7 @@ func runCLI(argv []string) int {
 			term.Finish(500 * time.Millisecond)
 		}
 	}
-	r, err := sandbox.Start(sandbox.Call{Mode: mode, Args: callArgs, Env: env, Stdio: stdio})
+	r, err := sandbox.Start(sandbox.Call{Mode: mode, Args: callArgs, Env: env, Stdio: stdio, Via: agent.ViaExplicit})
 	if term != nil {
 		term.HostHasSlave()
 	}
@@ -381,6 +360,9 @@ func runCLI(argv []string) int {
 		errorf("%v", err)
 		return exitNotFound
 	}
+	// The app's policy comes with every answer: the next exec of the
+	// preload library already follows a changed configuration.
+	sandbox.CacheFromEnv().RecordReply("", reply)
 	switch reply.Kind {
 	case proto.Found:
 		var hooks sandbox.TerminalHooks
@@ -401,6 +383,9 @@ func runCLI(argv []string) int {
 	case proto.NoCwd:
 		finish()
 		errorf("working directory %s does not exist on the host", reply.Path)
+	case proto.Denied:
+		finish()
+		errorf("not run on the host: %s (see %s check)", reply.Msg, names.Name)
 	default:
 		finish()
 		errorf("%s", reply.Msg)

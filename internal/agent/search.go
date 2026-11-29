@@ -11,15 +11,17 @@ import (
 
 // Search is where the agent looks for commands: the login PATH of the
 // command's directory (LoginPath) combined with the configuration
-// (spawnconf.Config.Effective). It is the one place both are put together:
+// (spawnconf.Config.SearchPath). It is the one place both are put together:
 // lookups, the PATH a command runs with, shims and `check` all use it.
 type Search struct {
 	LP  *LoginPath
 	Cfg spawnconf.Config
-	// FP is spawnconf.Fingerprint of the configuration file ("" without one),
-	// part of every generation: a changed file empties the sandbox's
-	// caches at the next answer.
-	FP string
+	// Policy is the generation of the app's policy (proto.Policy.Gen; it
+	// follows the configuration file's fingerprint), part of every
+	// generation: a changed file empties the sandbox's caches at the next
+	// answer, and a direct start from an entry of another policy is not
+	// made (sandbox.Cache.Lookup).
+	Policy string
 }
 
 // login returns the login PATH when the configuration uses it, without
@@ -59,17 +61,20 @@ func (s *Search) Resolve(name string) (string, string, bool) {
 // Gen is the generation of an answer found with path.
 func (s *Search) Gen(path string) string {
 	g := Generation(path)
-	if s.FP != "" {
-		g += "." + s.FP
+	if s.Policy != "" {
+		g += "." + s.Policy
 	}
 	return g
 }
 
 // Report is what `check` shows and what makes the shims: the configuration
 // (or its errors), the search path in the search's directory, and where
-// each shim name resolves.
-func (s *Search) Report(file string, exists bool, loadErr error) spawnconf.Report {
-	r := spawnconf.Report{File: file, Exists: exists, Cwd: s.LP.Cwd, UseLogin: s.Cfg.UseLoginShellPath}
+// each of shims resolves.
+func (s *Search) Report(file string, exists bool, loadErr error, shims []string) spawnconf.Report {
+	r := spawnconf.Report{File: file, Exists: exists, Cwd: s.LP.Cwd, UseLogin: s.Cfg.UseLoginShellPath, Default: s.Cfg.Default}
+	for _, w := range s.Cfg.Warnings {
+		r.Warnings = append(r.Warnings, spawnconf.FormatProblem(file, w))
+	}
 	if loadErr != nil {
 		var ce *spawnconf.Error
 		if errors.As(loadErr, &ce) {
@@ -93,7 +98,7 @@ func (s *Search) Report(file string, exists bool, loadErr error) spawnconf.Repor
 	}
 	r.Exclude = s.Cfg.ExcludePath
 	r.Effective = s.Cfg.SearchPath(login)
-	for _, name := range s.Cfg.Shims {
+	for _, name := range shims {
 		full, path, ok := s.Resolve(name)
 		sh := spawnconf.Shim{Name: name}
 		if ok {

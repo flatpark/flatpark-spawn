@@ -6,7 +6,11 @@
  * fork: fork while a second thread keeps malloc busy, exec in the child
  * (Chromium, node-pty): the hook must not take the allocator's locks.
  * execl* take at most two arguments. Exits with PROG's status, or 111 when
- * it could not start it. */
+ * it could not start it.
+ *
+ * launch repolicy NEW PROG [ARGS...]: posix_spawnp PROG twice, then rename
+ * NEW over $FLATPARK_SPAWN_CACHE/policy and posix_spawnp it once more: the
+ * library must notice the new policy within the same process. */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <pthread.h>
@@ -33,6 +37,23 @@ static int status_code(int st) { return WIFEXITED(st) ? WEXITSTATUS(st) : 128 + 
 int main(int argc, char **argv) {
     if (argc < 3) return 2;
     const char *mode = argv[1];
+    if (!strcmp(mode, "repolicy")) {
+        if (argc < 4) return 2;
+        const char *cache = getenv("FLATPARK_SPAWN_CACHE");
+        char dst[4096];
+        snprintf(dst, sizeof(dst), "%s/policy", cache ? cache : "");
+        int code = 0;
+        for (int i = 0; i < 3; i++) {
+            if (i == 2 && rename(argv[2], dst) != 0) { perror("rename"); return 2; }
+            pid_t pid;
+            int rc = posix_spawnp(&pid, argv[3], NULL, NULL, argv + 3, environ);
+            if (rc != 0) { printf("spawn: %s\n", strerror(rc)); fflush(stdout); code = 111; continue; }
+            int st;
+            waitpid(pid, &st, 0);
+            if (status_code(st)) code = status_code(st);
+        }
+        return code;
+    }
     char **child = argv + 2;
     size_t n = 0;
     while (environ[n]) n++;

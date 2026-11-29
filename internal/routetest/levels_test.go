@@ -196,4 +196,7 @@ func TestPolicyLevelMatchesGo(t *testing.T) {
 	if PolicyLevel("gen 1\nlevel listed") != LevelListed {
 		t.Error("no final newline")
 	}
+	if PolicyMax != proto.MaxPolicy {
+		t.Errorf("FPS_POLICY_MAX %d, proto.MaxPolicy %d", PolicyMax, proto.MaxPolicy)
+	}
 }
