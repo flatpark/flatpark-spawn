@@ -44,6 +44,7 @@ const (
 
 	AnswerTimeoutMS = int64(C.FPS_ANSWER_TIMEOUT_MS)
 	HelperWaitMS    = int64(C.FPS_HELPER_WAIT_MS)
+	PolicyRefreshS  = int64(C.FPS_POLICY_REFRESH)
 )
 
 // Ctx is the input of one decision.

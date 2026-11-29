@@ -37,6 +37,8 @@ HOST_PATH_CACHE := login-path.d
 MODE_PROBE  := --x-probe
 MODE_EXEC   := --x-exec
 MODE_LOOKUP := --x-lookup
+# The preload library's refresh of an app's policy file (nothing looked up).
+MODE_POLICY := --x-policy
 MODE_SHELL  := --x-shell
 MODE_SOCKET := --x-socket
 MODE_AGENT  := --x-agent

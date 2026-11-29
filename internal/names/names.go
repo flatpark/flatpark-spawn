@@ -23,6 +23,7 @@ const (
 	ModeProbe  = "--x-probe"
 	ModeExec   = "--x-exec"
 	ModeLookup = "--x-lookup"
+	ModePolicy = "--x-policy"
 	ModeShell  = "--x-shell"
 	ModeSocket = "--x-socket"
 	ModeAgent  = "--x-agent"

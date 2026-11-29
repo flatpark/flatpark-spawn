@@ -190,12 +190,11 @@ fps set --default level=unset                  # remove default: (fallback)
   permission still there.
   `set --default` changes no permission; it lists the installed apps whose
   permission no longer matches their level.
-- It prints what changed and when the app follows: a wider setting at its
-  next request to the host; a narrower one within about 30 s (restart the
-  app to apply it at once); `off` and back, shims, and a move up from
-  `explicit` after a restart (at `explicit` the app asks the host only
-  through shims and explicit calls, so a wider level would otherwise wait
-  for the next of those).
+- It prints what changed and when the app follows: a wider or a narrower
+  setting within about 30 s (restart the app to apply it at once); `off`
+  and back, shims, and anything wider from `explicit` after a restart (at
+  `explicit` the app asks the host only through shims and explicit calls,
+  so a wider setting would otherwise wait for the next of those).
 - `--command=flatpark-spawn` needs the command in the app's `PATH`; apps
   using the extension link it there (see [Using it in an
   app](#using-it-in-an-app)). For one that does not, use
@@ -308,12 +307,16 @@ apps:
   minus `exclude_path`. The command gets that search path as its `PATH`.
 - An absolute path (`/usr/bin/nvim`) needs no `include_path`. Under an
   `exclude_path` directory it is treated as missing on the host.
-- A changed file applies to running apps at their next request to the
-  host (a lookup, a forwarded command, `flatpark-spawn CMD`), without a
-  restart: a wider level or list from then on; for a narrower one, a
-  command the app ran in the 30 s before may still be started on the host
-  directly until that request. Restarting the app applies it at once.
-  Switching between `off` and another level needs a restart.
+- A changed file applies to running apps without a restart, at their next
+  request to the host (a lookup, a forwarded command, `flatpark-spawn
+  CMD`). An app at `listed`, `fallback` or `full` whose policy is 30 s old
+  also asks for it again before its next command, so a wider level or list
+  arrives within about 30 s even where the old one would never ask the
+  host (a name not under `forward`). For a narrower one, a command the app
+  ran in the 30 s before may still be started on the host directly until
+  then. Restarting the app applies it at once. At `explicit`, a wider
+  setting waits for the next shim or explicit call (restart to be sure);
+  switching between `off` and another level needs a restart.
 - Shims are made when the app starts, only for the names found in the
   search path (looked up in the directory the app was started in). Restart
   the app after adding one. A name that is not found gets no shim, and the
@@ -414,10 +417,11 @@ terminal configurations such as VS Code's `"path": "host-spawn"` keep working.
   they narrow what the app's normal operation does on the host, not what
   code in an app with the permission can do.
 - The level is enforced by the host side and cached in the app's runtime
-  directory. A narrower level takes effect at the app's next request to the
-  host; until then a command it ran in the last 30 s can still start on the
-  host directly. Restart the app to apply it at once. `off` and back needs
-  a restart.
+  directory. A changed level takes effect at the app's next request to the
+  host, or within about 30 s (at `listed` and up the app asks for its
+  policy again when it is that old); until then a command it ran in the
+  last 30 s can still start on the host directly. Restart the app to apply
+  it at once. `off` and back needs a restart.
 - At `explicit` and `listed`, bash's fallback for a command the sandbox
   lacks prints `sh: NAME: command not found` (127) itself, in English.
 - When the host does not answer within 5 s (a hung session bus, proxy or

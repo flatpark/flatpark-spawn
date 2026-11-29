@@ -546,4 +546,19 @@ func TestEffect(t *testing.T) {
 	if !e.SwitchedOn || !e.Restart() || !strings.Contains(e.Notes()[0], "restart") {
 		t.Errorf("on: %+v %v", e, e.Notes())
 	}
+	// Wider while staying at explicit (a name out of local): nothing at
+	// explicit refreshes the policy either.
+	e = Compare(Config{Default: Explicit, Local: []string{"git"}}, Config{Default: Explicit}, appX)
+	if !e.Wider || !e.FromExplicit || !e.Restart() {
+		t.Errorf("explicit, local shrinks: %+v", e)
+	}
+	// From listed with nothing under forward: the old policy never asks the
+	// host, the refresh brings it within about 30 s, no restart needed
+	// (REVIEW-0.3, important).
+	for _, after := range []Config{{Default: Fallback}, {Default: Listed, Apps: map[string]App{appX: {Forward: []string{"node"}}}}} {
+		e = Compare(Config{Default: Listed}, after, appX)
+		if !e.Wider || e.Restart() || !strings.Contains(e.Notes()[0], "within about 30 s") {
+			t.Errorf("from listed to %+v: %+v %v", after, e, e.Notes())
+		}
+	}
 }

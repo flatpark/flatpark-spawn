@@ -143,6 +143,12 @@ func TestShimMode(t *testing.T) {
 			"fps-both", nil, localOut(""), "", 0, false, ""},
 		{"policy's local: local, the host not asked", w.policy(t, "full", "local fps-both\n"),
 			"fps-both", nil, localOut(""), "", 0, false, ""},
+		// Older than sandbox.PolicyRefresh: refreshed first (the host is
+		// asked for the policy; here it refuses, and the old one holds).
+		{"policy's local, the policy is old: refreshed, then local", w.aged(t, w.policy(t, "full", "local fps-both\n")),
+			"fps-both", nil, localOut(""), "", 0, true, ""},
+		{"policy at level explicit, old: not refreshed", w.aged(t, w.policy(t, "explicit", "local fps-both\n")),
+			"fps-both", nil, localOut(""), "", 0, false, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			before := w.bus.Load()
@@ -215,6 +221,17 @@ func (w shimWorld) policy(t *testing.T, level, extra string) []string {
 	return []string{"FLATPARK_SPAWN_CACHE=" + dir}
 }
 
+// aged makes the policy file of env (w.policy's) older than
+// sandbox.PolicyRefresh.
+func (w shimWorld) aged(t *testing.T, env []string) []string {
+	t.Helper()
+	old := time.Now().Add(-sandbox.PolicyRefresh - time.Second)
+	if err := os.Chtimes(filepath.Join(strings.TrimPrefix(env[0], "FLATPARK_SPAWN_CACHE="), "policy"), old, old); err != nil {
+		t.Fatal(err)
+	}
+	return env
+}
+
 // TestProbeWithoutTheHost: enable.sh's --x-probe when HostCommand cannot
 // be used (here: the session bus refuses, as for an app without the
 // permission) exits 1 without a word, writes no policy and leaves the
@@ -251,6 +268,8 @@ func TestShellFallbackByLevel(t *testing.T) {
 		{"no policy file: explicit", nil, false},
 		{"explicit", w.policy(t, "explicit", "forward fps-x\n"), false},
 		{"listed, not under forward", w.policy(t, "listed", "forward git\n"), false},
+		// An old policy is refreshed first (here the host refuses: as it was).
+		{"listed, not under forward, the policy is old", w.aged(t, w.policy(t, "listed", "forward git\n")), true},
 		{"listed, under forward", w.policy(t, "listed", "forward fps-x\n"), true},
 		{"fallback", w.policy(t, "fallback", ""), true},
 		{"full", w.policy(t, "full", ""), true},
