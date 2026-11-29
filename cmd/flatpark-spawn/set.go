@@ -1,8 +1,9 @@
 package main
 
 // `flatpark-spawn set` and `flatpark-spawn check APP-ID`: the host's
-// config.yaml from the command line (DESIGN.md, 级别 / CLI). Both run on
-// the host; inside an app the FlatPark manager does this.
+// config.yaml from the command line (DESIGN.md, 级别 / CLI). Both act on
+// the host; run inside an app (flatpak run --command=flatpark-spawn APP
+// ...), they run there through HostCommand (viaHost), for any app id.
 
 import (
 	"bufio"
@@ -17,7 +18,11 @@ import (
 	"sort"
 	"strings"
 
+	"golang.org/x/sys/unix"
+
+	"github.com/flatpark/flatpark-spawn/internal/agent"
 	"github.com/flatpark/flatpark-spawn/internal/names"
+	"github.com/flatpark/flatpark-spawn/internal/sandbox"
 	"github.com/flatpark/flatpark-spawn/spawnconf"
 )
 
@@ -36,7 +41,10 @@ var setUsage = strings.ReplaceAll(`Usage: NAME set APP-ID KEY=VALUE... | --reset
        NAME set --default KEY=VALUE...
 
 Change the host's config.yaml for one app, or for every app (--default),
-keeping the file's comments and layout. Run it on the host.
+keeping the file's comments and layout. On the host, or in any app with
+the extension, where it runs on the host for you (the app needs
+--talk-name=org.freedesktop.Flatpak; without it, set says what to do):
+  flatpak run --command=NAME com.visualstudio.code set ...
 
   level=LEVEL     off, explicit, listed, fallback or full
   level=default   (an app) no level of its own: follow default: again
@@ -65,6 +73,78 @@ Examples:
   NAME set com.visualstudio.code --reset
   NAME set --default level=explicit
 `, "NAME", names.Name)
+
+// forwardedEnv: the variables of ours the host side gets, when they are
+// absolute paths: the configuration file and state directory to use
+// instead of the defaults (the e2e test apps carry them), and the flatpak
+// to call (tests). Nothing else of the sandbox's environment: the host
+// side runs in the host session's, with the host's XDG directories.
+var forwardedEnv = []string{names.Env("CONFIG"), names.Env("STATE"), names.Env("FLATPAK")}
+
+// viaHost runs `flatpark-spawn ARGS` (set, check APP-ID) on the host, from
+// inside an app: this same binary, started through HostCommand like the
+// agent, with our stdio; its exit status is ours. Without the app's
+// talk-name (or a session bus) it cannot: exit 2 with what to do.
+func viaHost(args []string, stderr io.Writer) int {
+	env := map[string]string{}
+	for _, k := range forwardedEnv {
+		if v := os.Getenv(k); filepath.IsAbs(v) {
+			env[k] = v
+		}
+	}
+	r, err := sandbox.StartCLI(args, env)
+	if err != nil {
+		noHost(args, err, stderr)
+		return 2
+	}
+	ws := r.Wait(nil)
+	r.Close()
+	sandbox.ExitWith(ws)
+	return 125 // not reached
+}
+
+// noHost says why `set`/`check APP-ID` could not reach the host, and how to
+// make it: the app running it needs the talk-name, for good (an override)
+// or for this one run (flatpak run --talk-name).
+func noHost(args []string, err error, stderr io.Writer) {
+	self := os.Getenv("FLATPAK_ID")
+	if self == "" {
+		self = "<app-id>"
+	}
+	fmt.Fprintf(stderr, "%s: %s: cannot reach the host from %s: %v\n", names.Name, args[0], self, err)
+	fmt.Fprintf(stderr, "It runs on the host, which needs this app to have --talk-name=%s. On the host, run\n", talkName)
+	fmt.Fprintf(stderr, "  flatpak override --user --talk-name=%s %s\n", talkName, self)
+	fmt.Fprintf(stderr, "and run this again; or, without keeping the permission, run it once as\n")
+	fmt.Fprintf(stderr, "  flatpak run --talk-name=%s --command=%s %s %s\n", talkName, names.Name, self, shellJoin(args))
+	fmt.Fprintf(stderr, "(The FlatPark manager does the same without a terminal.)\n")
+}
+
+// shellJoin quotes args for a POSIX shell.
+func shellJoin(args []string) string {
+	out := make([]string, len(args))
+	for i, a := range args {
+		out[i] = a
+		if a == "" || strings.Trim(a, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_./=+:,@%-") != "" {
+			out[i] = "'" + strings.ReplaceAll(a, "'", `'\''`) + "'"
+		}
+	}
+	return strings.Join(out, " ")
+}
+
+// hostCLI is the host end of viaHost: `--x-cli set ...` or `--x-cli check
+// APP-ID`, run as /proc/self/fd/N by HostCommand.
+func hostCLI(args []string) int {
+	// fd SelfFD is this executable: not for flatpak and other children.
+	unix.CloseOnExec(agent.SelfFD)
+	switch {
+	case len(args) >= 1 && args[0] == "set":
+		return runSet(args[1:], os.Stdout, os.Stderr)
+	case len(args) == 2 && args[0] == "check" && spawnconf.ValidAppID(args[1]):
+		return checkApp(args[1], os.Stdout, os.Stderr)
+	}
+	fmt.Fprintf(os.Stderr, "%s: %s: expected set ... or check APP-ID\n", names.Name, names.ModeCLI)
+	return 2
+}
 
 // parseSet reads set's arguments: the app ("" for --default) and the
 // operations.
@@ -148,8 +228,7 @@ func runSet(args []string, stdout, stderr io.Writer) int {
 		return 0
 	}
 	if sandboxed() {
-		fmt.Fprintf(stderr, "%s: set: run it on the host, or use the FlatPark manager\n", names.Name)
-		return 2
+		return viaHost(append([]string{"set"}, args...), stderr)
 	}
 	app, ops, err := parseSet(args)
 	if err != nil {
@@ -440,8 +519,7 @@ func userInstallation() string {
 // marked ✗.
 func checkApp(app string, w io.Writer, stderr io.Writer) int {
 	if sandboxed() {
-		fmt.Fprintf(stderr, "%s: check %s: run it on the host (inside an app, %s check shows that app)\n", names.Name, app, names.Name)
-		return 2
+		return viaHost([]string{"check", app}, stderr)
 	}
 	status := 0
 	paths := spawnconf.HostPaths(os.Getenv)

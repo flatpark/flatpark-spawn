@@ -381,6 +381,107 @@ else
     bad "status file of the claimed id" "$(ls "$STATE/status")"
 fi
 
+# ---- set / check APP-ID inside the app: done on the host ----
+group "set and check from the app"
+# As documented: flatpak run --command=flatpark-spawn APP set|check ...,
+# for another app's id. The host side writes the app's config.yaml (CFG,
+# forwarded as FLATPARK_SPAWN_CONFIG) and calls the flatpak named by
+# FLATPARK_SPAWN_FLATPAK: the real one, in a Flatpak user directory of the
+# run's own, so no real override is touched.
+TARGET=org.flatpark.SpawnE2E.Target
+FPU=$WORK/flatpak-user-$APP
+ISO=$WORK/flatpak-iso-$APP
+rm -rf "$FPU" "$FPU-system" "$FPU-config"
+real_flatpak=/usr/bin/flatpak
+[ -x "$real_flatpak" ] || real_flatpak=$(command -v flatpak)
+{
+    echo '#!/bin/sh'
+    echo "export FLATPAK_USER_DIR='$FPU' FLATPAK_SYSTEM_DIR='$FPU-system' FLATPAK_CONFIG_DIR='$FPU-config'"
+    echo "exec '$real_flatpak' \"\$@\""
+} >"$ISO"
+chmod 755 "$ISO"
+OVR=$FPU/overrides/$TARGET
+cli() { runf --env=FLATPARK_SPAWN_FLATPAK="$ISO" "$@"; }
+setcfg "# a comment set keeps" "$BASECFG"
+
+cli --command=flatpark-spawn "$APP" set $TARGET level=listed forward+=node >"$T/out" 2>"$T/err"
+rc=$?
+if [ "$rc" = 0 ] && [ "$(head -n 1 "$CFG")" = "# a comment set keeps" ] && grep -qx "$BASECFG" "$CFG" &&
+    grep -qx "  $TARGET:" "$CFG" && grep -qx "    level: listed" "$CFG" &&
+    grep -qx "    forward: \[node\]" "$CFG" && grep -qx 'org.freedesktop.Flatpak=talk' "$OVR" 2>/dev/null; then
+    ok "set in the app, for another app: config.yaml written on the host (comment kept), talk-name granted in the override"
+else
+    bad "set in the app" "exit $rc" "config: $(tr '\n' '|' <"$CFG")" "override: $(tr '\n' '|' <"$OVR" 2>&1)" \
+        "stdout: $(head -c 300 "$T/out")" "stderr: $(head -c 300 "$T/err")"
+fi
+
+out=$(cli --command=flatpark-spawn "$APP" check $TARGET 2>"$T/err")
+rc=$?
+if [ "$rc" = 0 ] && echo "$out" | grep -q "^  level      listed (from apps.$TARGET.level)\$" &&
+    echo "$out" | grep -q "^  forward    node\$" && echo "$out" | grep -q "^config: .*/config/config.yaml (found)\$"; then
+    ok "check APP-ID in the app: the host's view of that app"
+else
+    bad "check APP-ID in the app" "exit $rc" "$out" "stderr: $(head -c 300 "$T/err")"
+fi
+
+sum=$(cksum <"$CFG")
+cli --command=flatpark-spawn "$APP" set $TARGET level=bogus >"$T/out" 2>"$T/err"
+rc=$?
+if [ "$rc" = 2 ] && grep -q 'unknown level' "$T/err" && [ "$(cksum <"$CFG")" = "$sum" ]; then
+    ok "set in the app: the host side's exit status (2) and stderr come through"
+else
+    bad "exit status through" "exit $rc" "stderr: $(head -c 300 "$T/err")"
+fi
+
+cli --command=flatpark-spawn "$APP" set $TARGET level=off >"$T/out" 2>"$T/err"
+rc=$?
+if [ "$rc" = 0 ] && grep -qx 'org.freedesktop.Flatpak=none' "$OVR" 2>/dev/null && grep -qx "    level: off" "$CFG"; then
+    ok "set level=off in the app: talk-name removed in the override"
+else
+    bad "set level=off in the app" "exit $rc" "override: $(tr '\n' '|' <"$OVR" 2>&1)" "stderr: $(head -c 300 "$T/err")"
+fi
+
+# Without the talk-name the app cannot reach the host: exit 2, and what to
+# run instead; nothing written.
+sum=$(cksum <"$CFG")
+osum=$(cksum <"$OVR" 2>&1)
+cli --no-talk-name=org.freedesktop.Flatpak --command=flatpark-spawn "$APP" set $TARGET level=full >"$T/out" 2>"$T/err"
+rc=$?
+if [ "$rc" = 2 ] && [ ! -s "$T/out" ] &&
+    grep -qF "  flatpak override --user --talk-name=org.freedesktop.Flatpak $APP" "$T/err" &&
+    grep -qF "  flatpak run --talk-name=org.freedesktop.Flatpak --command=flatpark-spawn $APP set $TARGET level=full" "$T/err" &&
+    [ "$(cksum <"$CFG")" = "$sum" ] && [ "$(cksum <"$OVR" 2>&1)" = "$osum" ]; then
+    ok "set without the talk-name: exit 2 with the override (or flatpak run --talk-name) to use; nothing written"
+else
+    bad "set without the talk-name" "exit $rc" "stdout: $(head -c 300 "$T/out")" "stderr: $(head -c 600 "$T/err")"
+fi
+cli --no-talk-name=org.freedesktop.Flatpak --command=flatpark-spawn "$APP" check $TARGET >"$T/out" 2>"$T/err"
+rc=$?
+if [ "$rc" = 2 ] && grep -qF "flatpark-spawn: check: cannot reach the host from $APP" "$T/err"; then
+    ok "check APP-ID without the talk-name: exit 2 with the same advice"
+else
+    bad "check APP-ID without the talk-name" "exit $rc" "stderr: $(head -c 300 "$T/err")"
+fi
+
+# The other way the advice gives: the permission for this one run.
+cli --no-talk-name=org.freedesktop.Flatpak --talk-name=org.freedesktop.Flatpak --command=flatpark-spawn "$APP" \
+    set $TARGET level=full >"$T/out" 2>"$T/err"
+rc=$?
+if [ "$rc" = 0 ] && grep -qx "    level: full" "$CFG"; then
+    ok "flatpak run --talk-name=... for one run, as the advice says: works"
+else
+    bad "one-off --talk-name" "exit $rc" "stderr: $(head -c 300 "$T/err")"
+fi
+
+# check without an id keeps its in-app behaviour.
+out=$(run "$SPAWN" check 2>"$T/err")
+if echo "$out" | grep -q "^this app .*($APP, from " && echo "$out" | grep -q "^in this app ("; then
+    ok "check without an id in the app: unchanged (this app's level and shims)"
+else
+    bad "check without an id" "$out" "stderr: $(head -c 300 "$T/err")"
+fi
+rm -rf "$FPU" "$FPU-system" "$FPU-config" "$ISO"
+
 end_group
 setcfg "$BASECFG"
 echo "-- $APP levels: $pass ok, $failed failed, $skipped skipped"

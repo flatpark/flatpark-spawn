@@ -38,6 +38,7 @@ const (
 	ModeShell  = "$MODE_SHELL"
 	ModeSocket = "$MODE_SOCKET"
 	ModeAgent  = "$MODE_AGENT"
+	ModeCLI    = "$MODE_CLI"
 )
 
 // Version is set at build time with -ldflags -X.

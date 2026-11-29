@@ -110,7 +110,7 @@ func Start(c Call) (*Running, error) {
 		agentArgs = append(agentArgs, agent.ViaArg+c.Via)
 	}
 	agentArgs = append(agentArgs, c.Args...)
-	argv := append([]string{fmt.Sprintf("/proc/self/fd/%d", agent.SelfFD), names.ModeAgent}, agentArgs...)
+	argv := append([]string{selfPath(), names.ModeAgent}, agentArgs...)
 	fds := map[uint32]int{
 		0:               c.Stdio[0],
 		1:               c.Stdio[1],
@@ -132,6 +132,36 @@ func Start(c Call) (*Running, error) {
 		return nil, err
 	}
 	return &Running{Client: client, PID: pid, ctl: ours, sigs: sigs}, nil
+}
+
+// selfPath is how the host runs this executable, given as fd SelfFD.
+func selfPath() string { return fmt.Sprintf("/proc/self/fd/%d", agent.SelfFD) }
+
+// StartCLI runs this executable on the host the way Start runs the agent
+// (sent as fd SelfFD, run as /proc/self/fd/N), but as our own command line:
+// `ModeCLI ARGS...` (`set`, `check APP-ID`), with our stdin, stdout and
+// stderr, in the host session's environment plus env. Wait for it and
+// exit as it did.
+func StartCLI(args []string, env map[string]string) (*Running, error) {
+	sigs := notifyAsync()
+	client, err := hostcmd.Connect()
+	if err != nil {
+		return nil, err
+	}
+	self, err := os.Open("/proc/self/exe")
+	if err != nil {
+		client.Close()
+		return nil, err
+	}
+	defer self.Close()
+	argv := append([]string{selfPath(), names.ModeCLI}, args...)
+	fds := map[uint32]int{0: 0, 1: 1, 2: 2, agent.SelfFD: int(self.Fd())}
+	pid, err := client.Start("/", argv, fds, env, hostcmd.FlagWatchBus)
+	if err != nil {
+		client.Close()
+		return nil, err
+	}
+	return &Running{Client: client, PID: pid, sigs: sigs}, nil
 }
 
 // StartDirect runs a known host executable without the agent: the hot path

@@ -40,3 +40,6 @@ MODE_LOOKUP := --x-lookup
 MODE_SHELL  := --x-shell
 MODE_SOCKET := --x-socket
 MODE_AGENT  := --x-agent
+# `set` and `check APP-ID` run in an app: the same binary on the host,
+# started through HostCommand like the agent.
+MODE_CLI    := --x-cli

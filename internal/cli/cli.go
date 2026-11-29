@@ -122,10 +122,11 @@ func checkText(k Kind) string {
 	return fmt.Sprintf(`
 %[1]s check   checks the host's configuration (~/.config/%[1]s/config.yaml)
                        and the shims.
-%[1]s check APP-ID   that app's level, lists, permission and status (on the host).
+%[1]s check APP-ID   that app's level, lists, permission and status.
 %[1]s set APP-ID|--default KEY=VALUE...
-                       changes config.yaml, keeping its comments (on the host;
-                       %[1]s set --help).
+                       changes config.yaml, keeping its comments (%[1]s set --help).
+                       Both work on the host; run in an app, they run there for it
+                       (the app needs --talk-name=org.freedesktop.Flatpak).
 %[1]s -- check (or -- set) runs a host command of that name.
 `, names.Name)
 }
