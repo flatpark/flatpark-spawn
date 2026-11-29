@@ -248,7 +248,21 @@ static void release(struct claim *c) {
     c->s = NULL;
 }
 
-static void after_fork_child(void) { __atomic_store_n(&arena_owner, 0, __ATOMIC_RELAXED); }
+/* This process's pid, as of the constructor or the last fork (by
+ * pthread_atfork): a vfork child, which shares our memory but runs no fork
+ * handlers, has another (in_vfork_child). */
+static pid_t self_pid;
+
+static void after_fork_child(void) {
+    __atomic_store_n(&arena_owner, 0, __ATOMIC_RELAXED);
+    self_pid = getpid();
+}
+
+/* Whether this call runs in a vfork child (or another child of ours that
+ * shares our memory: clone with CLONE_VM, not a thread). Also true in a
+ * child of a raw clone or _Fork, which run no fork handlers either; what
+ * is skipped there is only an optimisation (the policy refresh). */
+static int in_vfork_child(void) { return getpid() != self_pid; }
 
 static size_t count(char *const v[]) {
     size_t n = 0;
@@ -293,6 +307,7 @@ static char *const *build_env(char *const src[], const struct env_plan *p, char 
  * the freedesktop runtimes). An app's own handler is left alone. */
 __attribute__((constructor)) static void init(void) {
     resolve();
+    self_pid = getpid();
     pthread_atfork(NULL, NULL, after_fork_child);
     if (!active()) return;
     setenv("BASH_FUNC_command_not_found_handle%%",
@@ -663,6 +678,8 @@ static int wants_text(int level, int need) {
 struct policy {
     int level;
     const char *text; /* NULL: not read (not needed), or there is none */
+    const char *path; /* the file, when there is one */
+    long long mtime;  /* its mtime, seconds */
 };
 
 /* Fills *p: level explicit when there is no policy to read (no cache
@@ -673,6 +690,7 @@ static NOINLINE int load_policy(char *const envp[], int need, struct claim *c,
                                 char small[POLICY_PATH_STACK], struct policy *p) {
     p->level = FPS_LEVEL_EXPLICIT;
     p->text = NULL;
+    p->path = NULL;
     const char *cache = env_get(envp, FPS_ENV("CACHE"));
     if (!cache || cache[0] != '/') return 0;
     size_t clen = strlen(cache), tail = strlen("/" FPS_CACHE_POLICY);
@@ -688,6 +706,8 @@ static NOINLINE int load_policy(char *const envp[], int need, struct claim *c,
         return 0;
     struct stat st;
     if (stat(path, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size >= FPS_POLICY_MAX) return 0;
+    p->path = path;
+    p->mtime = (long long)st.st_mtim.tv_sec;
     struct policy_key k;
     policy_key_of(&st, &k);
     int level;
@@ -700,9 +720,44 @@ static NOINLINE int load_policy(char *const envp[], int need, struct claim *c,
     struct scratch *s = c->s;
     if (!(s->key_valid && policy_key_eq(&s->key, &k)) && read_policy(path, s, &k) != 0) return 0;
     if (!known) publish_level(&k, s->level);
+    p->mtime = s->key.sec;
     p->level = s->level;
     if (wants_text(s->level, need)) p->text = s->policy;
     return 0;
+}
+
+/* ---- the policy refresh ----
+ *
+ * The policy file changes only when some request reaches the agent. Where
+ * the old policy keeps a name in the sandbox without asking (not under
+ * forward at listed, the sandbox's own copy at fallback, a local name), a
+ * wider configuration would never arrive: so at the levels that route,
+ * a policy file older than FPS_POLICY_REFRESH is brought up to date
+ * before the exec is decided (the command's policy mode: one round trip
+ * to the agent, which looks nothing up). The command renews the mtime of
+ * an unchanged policy whenever an answer brings it (sandbox.StorePolicy),
+ * so an app that talks to the host anyway does not refresh.
+ *
+ * Once per FPS_POLICY_REFRESH for the whole app, not per process: whoever
+ * refreshes first sets the file's mtime to now, and every other process
+ * then finds it fresh. A file that cannot be touched is not refreshed
+ * (else every exec would try). Not in a signal handler, and not in a vfork
+ * child, whose parent waits: that exec decides by the policy it has. */
+static int refresh_due(const struct policy *p) {
+    if (!p->path || p->level < FPS_LEVEL_LISTED) return 0;
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    long long age = (long long)ts.tv_sec - p->mtime;
+    return age >= FPS_POLICY_REFRESH || age < -1;
+}
+
+/* 1 when a refresh ran (and the file is worth reading again). */
+static NOINLINE int refresh_policy(const struct policy *p) {
+    if (in_signal_handler() || in_vfork_child()) return 0;
+    if (utimensat(AT_FDCWD, p->path, NULL, 0) != 0) return 0;
+    char *argv[] = {(char *)FPS_NAME, (char *)FPS_MODE_POLICY, NULL};
+    run_helper(argv);
+    return 1;
 }
 
 /* FPS_HOST and the target, or FPS_LOCAL. The target points into file or
@@ -719,7 +774,9 @@ static enum fps_route decide(const char *file, char *const argv[], char *const e
     char path[POLICY_PATH_STACK];
     struct policy p;
     enum fps_route r = FPS_LOCAL;
-    if (load_policy(envp, shim ? NEED_SHIM : NEED_ROUTED, &c, path, &p) != 0) goto out;
+    int need = shim ? NEED_SHIM : NEED_ROUTED;
+    if (load_policy(envp, need, &c, path, &p) != 0) goto out;
+    if (refresh_due(&p) && refresh_policy(&p) && load_policy(envp, need, &c, path, &p) != 0) goto out;
     /* Below listed only a shim is routed (fps_route_exec): spare the rest. */
     if (p.level == FPS_LEVEL_OFF || (p.level < FPS_LEVEL_LISTED && !shim)) goto out;
     if (claim(&c) != 0) goto out;

@@ -35,6 +35,7 @@ const (
 	ModeProbe  = "$MODE_PROBE"
 	ModeExec   = "$MODE_EXEC"
 	ModeLookup = "$MODE_LOOKUP"
+	ModePolicy = "$MODE_POLICY"
 	ModeShell  = "$MODE_SHELL"
 	ModeSocket = "$MODE_SOCKET"
 	ModeAgent  = "$MODE_AGENT"
@@ -82,6 +83,7 @@ c)
 #define FPS_CACHE_POLICY "$CACHE_POLICY"
 #define FPS_MODE_EXEC "$MODE_EXEC"
 #define FPS_MODE_LOOKUP "$MODE_LOOKUP"
+#define FPS_MODE_POLICY "$MODE_POLICY"
 #define FPS_MODE_SHELL "$MODE_SHELL"
 #define FPS_MODE_SOCKET "$MODE_SOCKET"
 #endif

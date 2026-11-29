@@ -262,6 +262,19 @@ func TestPolicyFile(t *testing.T) {
 	if st2, _ := os.Stat(PolicyFile(dir)); !st2.ModTime().Equal(st1.ModTime()) {
 		t.Fatal("an unchanged policy is not rewritten (the preload library rereads on a change)")
 	}
+	// Once it is older than half PolicyRefresh, the same policy again
+	// renews its mtime: the preload library then need not refresh it.
+	aged := time.Now().Add(-PolicyRefresh / 2)
+	if err := os.Chtimes(PolicyFile(dir), aged, aged); err != nil {
+		t.Fatal(err)
+	}
+	a.RecordReply("", proto.Reply{Kind: proto.Report, Policy: pol})
+	if st3, _ := os.Stat(PolicyFile(dir)); time.Since(st3.ModTime()) > 5*time.Second {
+		t.Fatalf("an aged, unchanged policy kept its mtime %v", st3.ModTime())
+	}
+	if b, _ := os.ReadFile(PolicyFile(dir)); string(b) != pol {
+		t.Fatalf("the text changed: %q", b)
+	}
 	// Keep b's entry aside, as a process that read it just before.
 	saved, err := os.ReadFile(filepath.Join(b.CwdDir(), "gen"))
 	if err != nil {

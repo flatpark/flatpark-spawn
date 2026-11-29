@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"time"
 
 	"github.com/flatpark/flatpark-spawn/internal/names"
 	"github.com/flatpark/flatpark-spawn/internal/proto"
@@ -58,11 +59,44 @@ func PolicyEffective(p proto.Policy) spawnconf.Effective {
 	return e
 }
 
+// PolicyStale: the policy file is at a level that routes (listed and up)
+// and older than PolicyRefresh (or dated in the future): what the preload
+// library refreshes before an exec, and the command before bash's fallback
+// or a shim decides by it.
+func (c Cache) PolicyStale() bool {
+	st, err := os.Stat(PolicyFile(c.Dir))
+	if err != nil || !filepath.IsAbs(c.Dir) {
+		return false
+	}
+	if age := time.Since(st.ModTime()); age < PolicyRefresh && age > -time.Second {
+		return false
+	}
+	return PolicyEffective(mustPolicy(c.Dir)).Level.Intercepts()
+}
+
+func mustPolicy(dir string) proto.Policy {
+	p, _ := ReadPolicy(dir)
+	return p
+}
+
+// ClaimRefresh sets the policy file's mtime to now, before a refresh: every
+// other process of the app then finds it fresh. False when it cannot be
+// touched (then nobody refreshes: else every decision would try).
+func (c Cache) ClaimRefresh() bool {
+	now := time.Now()
+	return os.Chtimes(PolicyFile(c.Dir), now, now) == nil
+}
+
 // StorePolicy writes the policy file, unless it says that already. A new
 // generation (the configuration file changed) empties the lookup cache of
 // every working directory first, so that no answer made under the old
 // policy is used again: neither by the preload library nor for a direct
 // start (which checks the generation as well, Cache.Lookup).
+//
+// The same text again only renews the file's mtime, and only once it is
+// half PolicyRefresh old: the mtime says when the policy was last known to
+// be current, and the preload library refreshes an older one itself. Not
+// at every answer: each new mtime makes every process read the file again.
 func (c Cache) StorePolicy(text string) {
 	if text == "" || !filepath.IsAbs(c.Dir) {
 		return
@@ -70,6 +104,10 @@ func (c Cache) StorePolicy(text string) {
 	file := PolicyFile(c.Dir)
 	old, err := os.ReadFile(file)
 	if err == nil && string(old) == text {
+		if st, err := os.Stat(file); err == nil && time.Since(st.ModTime()) >= PolicyRefresh/2 {
+			now := time.Now()
+			_ = os.Chtimes(file, now, now)
+		}
 		return
 	}
 	if proto.ParsePolicy(string(old)).Gen != proto.ParsePolicy(text).Gen {

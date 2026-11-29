@@ -51,6 +51,8 @@ func main() {
 			os.Exit(forwardShell(os.Args[2:]))
 		case names.ModeLookup:
 			os.Exit(lookup(os.Args[2:]))
+		case names.ModePolicy:
+			os.Exit(refreshPolicy(os.Args[2:]))
 		case names.ModeSocket:
 			os.Exit(socketHelper(os.Args[2:]))
 		case names.ModeCLI:
@@ -233,6 +235,7 @@ func forwardShell(args []string) int {
 	}
 	shell, name, rest := args[0], args[1], args[2:]
 	if sandbox.ValidName(name) {
+		refreshIfStale()
 		d := spawnconf.Route(sandbox.CurrentPolicy(), args[1:], cwd(), spawnconf.Facts{
 			File: name, PathSearch: true, EnvLocal: os.Getenv(names.Env("LOCAL")),
 			SandboxHas: func(string) bool { return false },
@@ -309,6 +312,49 @@ func lookupName(name string) int {
 		return 1
 	}
 	return 2
+}
+
+// refreshPolicy is the preload library's refresh of the app's policy file
+// (sandbox.PolicyRefresh): 0 when the agent's answer brought it, 2 when the
+// host could not be asked or did not answer in time.
+func refreshPolicy(args []string) int {
+	if len(args) != 0 {
+		return 2
+	}
+	return askPolicy()
+}
+
+// refreshIfStale is the preload library's refresh, for the decisions the
+// command makes by the policy file itself (bash's fallback, a shim): in a
+// process without the library (VS Code's extension host) nothing else
+// would bring a wider configuration while the old policy keeps a name in
+// the sandbox.
+func refreshIfStale() {
+	if c := sandbox.CacheFromEnv(); c.PolicyStale() && c.ClaimRefresh() {
+		askPolicy()
+	}
+}
+
+func askPolicy() int {
+	return answerWithin(2, func() int {
+		// As for a lookup: the host side gets /dev/null as stdin and stdout.
+		stdio := [3]int{0, 1, 2}
+		if null, err := os.OpenFile(os.DevNull, os.O_RDWR, 0); err == nil {
+			defer null.Close()
+			stdio[0], stdio[1] = int(null.Fd()), int(null.Fd())
+		}
+		r, err := sandbox.Start(sandbox.Call{Mode: agent.ModePolicy, Args: []string{cwd()}, Stdio: stdio})
+		if err != nil {
+			return 2
+		}
+		defer r.Done()
+		reply, err := r.Reply()
+		if err != nil || reply.Policy == "" {
+			return 2
+		}
+		sandbox.CacheFromEnv().RecordReply("", reply)
+		return 0
+	})
 }
 
 // socketHelper creates a socket on the host for the preload library, whose

@@ -56,6 +56,11 @@ const (
 	ModeSocket = "socket" // DOMAIN TYPE PROTOCOL COUNT
 	ModeProbe  = "probe"  // CWD: an app's start: its level and shims (Report)
 	ModeCheck  = "check"  // CWD: the configuration report (Report)
+	// ModePolicy: CWD: nothing but the app's policy (None, with the policy
+	// as every answer has it): the preload library's refresh of a policy
+	// file that no other request brought up to date for a while. Nothing
+	// is looked up, no login shell runs.
+	ModePolicy = "policy"
 )
 
 // CacheDir is the host-side cache directory, shared by every app.
@@ -187,8 +192,9 @@ func Run(args []string) int {
 		return fail("agent: %s needs a working directory", q.mode)
 	}
 	cwd := args[0]
-	if q.mode == ModeProbe || q.mode == ModeCheck {
-		// The report carries the errors; no warning of our own.
+	if q.mode == ModeProbe || q.mode == ModeCheck || q.mode == ModePolicy {
+		// The report carries the errors (a refresh: the status file, and
+		// the app's next request); no warning of our own.
 		if st, err := os.Stat(cwd); err != nil || !st.IsDir() {
 			cwd = os.Getenv("HOME")
 		}
@@ -212,6 +218,15 @@ func Run(args []string) int {
 		}
 		r.AppID, r.Level, r.Configured = q.eff.AppID, q.eff.Level, q.eff.Configured
 		if q.reply(proto.Reply{Kind: proto.Report, Msg: r.Encode()}) != nil {
+			return 125
+		}
+		return 0
+	case ModePolicy:
+		if len(args) != 1 {
+			return fail("agent: policy needs cwd")
+		}
+		q.status(s)
+		if q.reply(proto.Reply{Kind: proto.None}) != nil {
 			return 125
 		}
 		return 0

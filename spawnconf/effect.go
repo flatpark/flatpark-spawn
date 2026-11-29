@@ -5,17 +5,23 @@ import "slices"
 // Effect is what a change of the configuration means for one app and when
 // the app follows it (DESIGN.md, 级别 / 执行):
 //   - wider (a higher level, a name added to forward, one taken out of
-//     local): at the app's next request to the host;
+//     local), from listed, fallback or full: within about 30 s. The app's
+//     policy arrives with its next request to the host; where its old
+//     policy would not ask (a name not under forward, the sandbox's own
+//     copy at fallback, a local name), the app's first command after its
+//     policy is 30 s old refreshes it (PolicyRefresh in the command), so
+//     the wider setting does not wait for a request that never comes;
 //   - narrower: at the next request too, but until then a command the app
 //     ran in the last 30 s may still be started on the host directly from
 //     the sandbox's cache; restarting the app applies it at once;
 //   - off and back, and shims: only when the app starts again (the
 //     permission, the preload library and the shims are set up then);
-//   - from explicit up to listed, fallback or full: at explicit nothing
-//     the app runs by itself asks the host (the preload library does not
-//     intercept, bash's fallback asks only by the cached policy), so the
-//     wider level arrives with the next shim or explicit call; a restart
-//     applies it for sure.
+//   - wider from explicit (up to listed, fallback or full, or a name taken
+//     out of local): at explicit nothing the app runs by itself asks the
+//     host and nothing refreshes its policy (the preload library does not
+//     intercept, bash's fallback and a local shim decide by the cached
+//     policy), so it arrives with the next shim or explicit call that does
+//     reach the host; a restart applies it for sure.
 type Effect struct {
 	AppID         string
 	Before, After Effective
@@ -29,8 +35,8 @@ type Effect struct {
 	SwitchedOn, SwitchedOff bool
 	// ShimsChanged: the app's shims differ.
 	ShimsChanged bool
-	// FromExplicit: from explicit to a level that forwards by itself
-	// (listed and up); see above.
+	// FromExplicit: wider, from explicit (to a level that forwards by
+	// itself, listed and up, or a name out of local); see above.
 	FromExplicit bool
 }
 
@@ -60,7 +66,7 @@ func Compare(before, after Config, appID string) Effect {
 		}
 	}
 	e.ShimsChanged = gained(b.Shims, a.Shims) || gained(a.Shims, b.Shims)
-	e.FromExplicit = b.Level == Explicit && a.Level.Intercepts()
+	e.FromExplicit = b.Level == Explicit && (a.Level.Intercepts() || e.Wider)
 	e.Changed = e.Wider || e.Narrower || e.ShimsChanged
 	return e
 }
@@ -87,7 +93,7 @@ func (e Effect) Notes() []string {
 	case e.Narrower:
 		out = append(out, "narrower: applies at the app's next request to the host, within about 30 s; restart the app to apply it at once")
 	case e.Wider:
-		out = append(out, "wider: applies at the app's next request to the host")
+		out = append(out, "wider: applies within about 30 s (at the app's next request to the host, or its first command once its policy is 30 s old); restart the app to apply it at once")
 	}
 	if e.ShimsChanged && !e.SwitchedOn && !e.SwitchedOff {
 		out = append(out, "shims change when the app restarts")

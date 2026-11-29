@@ -124,6 +124,7 @@ func runShim(name string, args []string) int {
 		errorf("%s: %v", p, err)
 		return 126
 	}
+	refreshIfStale()
 	eff := sandbox.CurrentPolicy()
 	if eff.Level == spawnconf.Off || eff.KeepsLocal(name) || listed(os.Getenv(names.Env("LOCAL")), name) {
 		return local()

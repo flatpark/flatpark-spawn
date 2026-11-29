@@ -96,6 +96,14 @@ case $1 in
 	fps-hang) echo $$ >"$FPS_TEST_LOG.pid"; exec sleep 60 ;;
 	esac
 	exit 1 ;;
+--x-policy)
+	# The agent's answer: the policy FPS_TEST_NEXT_POLICY names, renamed
+	# over the old one as the command writes it.
+	[ -n "${FPS_TEST_LOG-}" ] && echo "policy" >>"$FPS_TEST_LOG"
+	[ -n "${FPS_TEST_NEXT_POLICY-}" ] || exit 2
+	cp "$FPS_TEST_NEXT_POLICY" "$FLATPARK_SPAWN_CACHE/policy.new" &&
+		mv "$FLATPARK_SPAWN_CACHE/policy.new" "$FLATPARK_SPAWN_CACHE/policy"
+	exit 0 ;;
 --x-exec) t=$2; shift 3; echo "host: $t argc=$#"; exit 0 ;;
 esac
 exit 2
@@ -855,3 +863,89 @@ func routeDefine(t *testing.T, name string) int64 {
 
 func answerTimeoutMS(t *testing.T) int64 { return routeDefine(t, "FPS_ANSWER_TIMEOUT_MS") }
 func helperWaitMS(t *testing.T) int64    { return routeDefine(t, "FPS_HELPER_WAIT_MS") }
+
+// TestPolicyRefresh: at the levels that route, a policy file older than
+// FPS_POLICY_REFRESH is refreshed (the command's policy mode) before the
+// exec is decided, so that a wider configuration arrives even where the
+// old policy would not ask the host (REVIEW-0.3, important). Once for all
+// processes (the first sets the mtime to now); not at explicit, not in a
+// signal handler or a vfork child; a failed refresh is not retried at
+// every exec.
+func TestPolicyRefresh(t *testing.T) {
+	w := setup(t)
+	refresh := time.Duration(routeDefine(t, "FPS_POLICY_REFRESH")) * time.Second
+	const host, enoent = "host: fps-hostonly argc=0\n", ""
+	for _, tc := range []struct {
+		name, policy, next string
+		age                time.Duration
+		start              []string
+		want               string
+		refreshed          bool
+	}{
+		{"listed, forward empty -> fallback", "level listed\n", "level fallback\n",
+			refresh + time.Second, []string{"execvp", "fps-hostonly"}, host, true},
+		{"listed -> forward fps-hostonly", "level listed\nforward git\n", "level listed\nforward git\nforward fps-hostonly\n",
+			refresh + time.Second, []string{"spawnp", "fps-hostonly"}, host, true},
+		{"fallback -> full (a name the sandbox has)", "level fallback\n", "level full\n",
+			refresh + time.Second, []string{"spawnp", "fps-both"}, "host: fps-both argc=0\n", true},
+		{"full, local -> not local", "level full\nlocal fps-both\n", "level full\n",
+			refresh + time.Second, []string{"spawnp", "fps-both"}, "host: fps-both argc=0\n", true},
+		{"a fresh policy: not refreshed", "level listed\n", "level fallback\n",
+			refresh / 2, []string{"execvp", "fps-hostonly"}, enoent, false},
+		{"explicit: not refreshed", "level explicit\n", "level fallback\n",
+			refresh + time.Second, []string{"execvp", "fps-hostonly"}, enoent, false},
+		{"in a signal handler: not refreshed", "level listed\n", "level fallback\n",
+			refresh + time.Second, []string{"sig", "16384", "execvp", "fps-hostonly"}, enoent, false},
+		{"in a vfork child: not refreshed", "level listed\n", "level fallback\n",
+			refresh + time.Second, []string{"vfork", "fps-hostonly"}, enoent, false},
+		{"the host does not answer: as it was", "level listed\n", "",
+			refresh + time.Second, []string{"execvp", "fps-hostonly"}, enoent, true},
+	} {
+		dir := policyDir(t, "gen 1\n"+tc.policy)
+		old := time.Now().Add(-tc.age)
+		if err := os.Chtimes(filepath.Join(dir, "policy"), old, old); err != nil {
+			t.Fatal(err)
+		}
+		log := filepath.Join(t.TempDir(), "log")
+		env := w.env(w.sbin+":/usr/bin:/bin", "FPS_TEST_LOG="+log)
+		env[5] = "FLATPARK_SPAWN_CACHE=" + dir
+		if tc.next != "" {
+			next := filepath.Join(t.TempDir(), "next")
+			if err := os.WriteFile(next, []byte("gen 2\n"+tc.next), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			env = append(env, "FPS_TEST_NEXT_POLICY="+next)
+		}
+		refreshes := func() int {
+			b, _ := os.ReadFile(log)
+			return strings.Count(string(b), "policy\n")
+		}
+		out, errs, code := w.start(t, env, tc.start[0], tc.start[1:]...)
+		if tc.want == enoent {
+			if code != 111 || out != "" {
+				t.Errorf("%s: exit %d %q %q, want ENOENT", tc.name, code, out, errs)
+			}
+		} else if out != tc.want || code != 0 {
+			t.Errorf("%s: exit %d %q %q, want %q", tc.name, code, out, errs, tc.want)
+		}
+		if got := refreshes(); got != b2i(tc.refreshed) {
+			t.Errorf("%s: %d refreshes, want %v", tc.name, got, tc.refreshed)
+		}
+		if !tc.refreshed {
+			continue
+		}
+		// The next exec (another process) finds the policy fresh, also
+		// when the refresh failed.
+		w.start(t, env, "execvp", "fps-hostonly")
+		if got := refreshes(); got != 1 {
+			t.Errorf("%s: a second process refreshed too (%d)", tc.name, got)
+		}
+	}
+}
+
+func b2i(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}

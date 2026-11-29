@@ -15,6 +15,15 @@ import "time"
 // same (internal/routetest checks it).
 const AnswerTimeout = 5 * time.Second
 
+// PolicyRefresh: a policy file older than this is refreshed (names.ModePolicy)
+// by the preload library before the next exec it routes, at the levels that
+// route (listed and up); an agent answer that brings the same policy again
+// makes it new (Cache.StorePolicy). So a wider configuration reaches a
+// running app within this long even where its old policy would never ask
+// the host (a name kept local, or not under forward at listed). As
+// preload/route.h's FPS_POLICY_REFRESH (internal/routetest checks it).
+const PolicyRefresh = 30 * time.Second
+
 // Within runs f and waits at most d for it to return; false when it did
 // not. f goes on in the background: the caller must not read what f
 // writes then, and what f holds (a bus connection) is released when this

@@ -258,6 +258,52 @@ else
     bad "tightened in a running app" "got: $(tr '\n' ' ' <"$T/live")" "stderr: $(head -c 300 "$T/err")"
 fi
 rm -f "$GO"
+# Loosening from listed with nothing under forward (REVIEW-0.3): the old
+# policy never asks the host, so no request brings the new one. The app's
+# first command once its policy file is 30 s old asks for it again (here:
+# the `sleep` of the waiting loop), in real time.
+setcfg "default: full" "apps:" "  $APP:" "    level: listed"
+long_wait="i=0; while [ ! -e '$GO' ] && [ \$i -lt 500 ]; do sleep 0.1; i=\$((i+1)); done"
+runf --filesystem="$WORK/config:ro" "$APP" sh -c "$P execvp fps-test-hostonly; echo rc=\$?
+    $long_wait
+    $P execvp fps-test-hostonly; echo rc=\$?" >"$T/live" 2>"$T/err" &
+live=$!
+wait_for "$T/live" '^rc=' || echo "       (the app did not get going within 30 s)"
+setcfg "default: full" "apps:" "  $APP:" "    level: fallback"
+changed=$(date +%s)
+i=0
+while ! grep -qx 'level fallback' "$CACHE/policy" 2>/dev/null && [ "$i" -lt 450 ]; do
+    sleep 0.1
+    i=$((i + 1))
+done
+took=$(($(date +%s) - changed))
+touch "$GO"
+wait "$live"
+if [ "$(tr '\n' ' ' <"$T/live")" = "rc=111 host-only-ok rc=0 " ] && [ "$took" -le 35 ]; then
+    ok "loosened (listed, nothing under forward -> fallback) in a running app that never asks the host: the policy refreshed itself after ${took}s (<= 35)"
+else
+    bad "loosened from listed without a request" "got: $(tr '\n' ' ' <"$T/live"), the policy after ${took}s: $(tr '\n' '|' <"$CACHE/policy")" \
+        "stderr: $(head -c 300 "$T/err")"
+fi
+rm -f "$GO"
+# The same for a name added to forward; the 30 s are made up by dating the
+# policy file back.
+setcfg "default: full" "apps:" "  $APP:" "    level: listed"
+runf --filesystem="$WORK/config:ro" "$APP" sh -c "$P execvp fps-test-hostonly; echo rc=\$?
+    $in_app_wait
+    $P execvp fps-test-hostonly; echo rc=\$?" >"$T/live" 2>"$T/err" &
+live=$!
+wait_for "$T/live" '^rc=' || echo "       (the app did not get going within 30 s)"
+setcfg "default: full" "apps:" "  $APP:" "    level: listed" "    forward: [fps-test-hostonly]"
+touch -d '-40 seconds' "$CACHE/policy"
+touch "$GO"
+wait "$live"
+if [ "$(tr '\n' ' ' <"$T/live")" = "rc=111 host-only-ok rc=0 " ]; then
+    ok "loosened (forward += a name) in a running app at listed: applies once its policy is 30 s old"
+else
+    bad "loosened forward without a request" "got: $(tr '\n' ' ' <"$T/live")" "stderr: $(head -c 300 "$T/err")"
+fi
+rm -f "$GO"
 # The direct start's generation check: the policy changed (here: an
 # exclude_path) and the new one has reached the sandbox, but an entry made
 # under the old one is still there (put back from a copy, as a process may

@@ -237,3 +237,36 @@ func TestAppID(t *testing.T) {
 		t.Errorf("no socket: %q", got)
 	}
 }
+
+// TestAgentPolicyMode: the preload library's refresh gets the app's
+// current policy and nothing else: no login shell runs (here: one that
+// would leave a mark), and a broken file prints no warning on the app's
+// stderr (the refresh comes every 30 s).
+func TestAgentPolicyMode(t *testing.T) {
+	cwd := t.TempDir()
+	cfg := filepath.Join(t.TempDir(), "config.yaml")
+	mark := filepath.Join(t.TempDir(), "ran")
+	shell := filepath.Join(t.TempDir(), "shell")
+	if err := os.WriteFile(shell, []byte("#!/bin/sh\ntouch '"+mark+"'\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ body, level string }{
+		{"apps:\n  " + testApp + ":\n    level: listed\n    forward: [git]\n", "listed"},
+		{"default: full\n", "full"},
+		{"default: off\n", "off"},
+		{"apps: [\n", "explicit"},
+	} {
+		if err := os.WriteFile(cfg, []byte(tc.body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		r := runAgentWith(t, agentRun{args: []string{ModePolicy, cwd}, seedCwd: cwd, shell: shell, config: cfg,
+			flags: []string{AppArg + testApp, StateArg + t.TempDir()}})
+		pol := proto.ParsePolicy(r.reply.Policy)
+		if r.status != 0 || r.reply.Kind != proto.None || pol.Level != tc.level || pol.Gen == "" || r.stderr != "" {
+			t.Errorf("%q: %+v, policy %+v", tc.body, r, pol)
+		}
+	}
+	if _, err := os.Stat(mark); err == nil {
+		t.Error("a policy refresh ran the login shell")
+	}
+}
