@@ -12,7 +12,7 @@
 // A fully pipelined connection (SASL, Hello, AddMatch and HostCommand in one
 // write, as sd-bus does) was measured and dropped: it saved 0.26-0.54 ms per
 // forward but needed to write godbus's unexported Message.serial through
-// reflect/unsafe. See DESIGN.md, 性能.
+// reflect/unsafe. See README, Decided against.
 package hostcmd
 
 import (

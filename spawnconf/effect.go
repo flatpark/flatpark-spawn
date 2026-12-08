@@ -3,7 +3,7 @@ package spawnconf
 import "slices"
 
 // Effect is what a change of the configuration means for one app and when
-// the app follows it (DESIGN.md, 级别 / 执行):
+// the app follows it (README, Policy, caches and when a change applies):
 //   - wider (a higher level, a name added to forward, one taken out of
 //     local), from listed, fallback or full: within about 30 s. The app's
 //     policy arrives with its next request to the host; where its old
@@ -77,7 +77,7 @@ func (e Effect) Restart() bool {
 }
 
 // Notes say, in English, when the app follows the change (for
-// `flatpark-spawn set`; the manager words its own).
+// `flatpark-spawn set`; Parkland words its own).
 func (e Effect) Notes() []string {
 	if !e.Changed {
 		return []string{"no change for this app"}

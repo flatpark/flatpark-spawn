@@ -2,7 +2,8 @@
 //
 // It is four programs in one static binary:
 //   - the user-facing command (and host-spawn's, by basename; see internal/cli),
-//     with `flatpark-spawn check [APP-ID]` and `flatpark-spawn set` (set.go);
+//     with `flatpark-spawn check [APP-ID]`, `flatpark-spawn set` (set.go) and
+//     `flatpark-spawn enable|disable|sync|status` (manage.go);
 //   - a shim, when run through a link in the app's shim directory (runShim);
 //   - the sandbox end of libflatpark-spawn.so's forwarding (internal modes,
 //     names.Mode*), never PTY, never interactive;
@@ -36,15 +37,13 @@ func main() {
 		os.Unsetenv("GOMAXPROCS")
 		os.Unsetenv(names.Env("GOMAXPROCS"))
 	}
-	if name, ok := shimName(); ok {
-		os.Exit(runShim(name, os.Args[1:]))
+	if name, auto, ok := shimName(); ok {
+		os.Exit(runShim(name, os.Args[1:], auto))
 	}
 	if len(os.Args) >= 2 && internal(os.Args[0]) {
 		switch os.Args[1] {
 		case names.ModeAgent:
 			os.Exit(agent.Run(os.Args[2:]))
-		case names.ModeProbe:
-			os.Exit(probe(os.Args[2:]))
 		case names.ModeExec:
 			os.Exit(forwardExec(os.Args[2:]))
 		case names.ModeShell:
@@ -55,13 +54,11 @@ func main() {
 			os.Exit(refreshPolicy(os.Args[2:]))
 		case names.ModeSocket:
 			os.Exit(socketHelper(os.Args[2:]))
-		case names.ModeCLI:
-			os.Exit(hostCLI(os.Args[2:]))
 		}
 	}
 	// Subcommands, under our own name only. `check` alone or with an app
-	// id, and `set`: a host command of either name runs with
-	// `flatpark-spawn -- check ...`.
+	// id, `set`, and the switch (manage.go): a host command of either name
+	// runs with `flatpark-spawn -- check ...`.
 	if len(os.Args) >= 2 && cli.KindOf(os.Args[0]) == cli.Ours {
 		switch {
 		case os.Args[1] == "check" && len(os.Args) == 2:
@@ -70,15 +67,17 @@ func main() {
 			os.Exit(checkApp(os.Args[2], os.Stdout, os.Stderr))
 		case os.Args[1] == "set":
 			os.Exit(runSet(os.Args[2:], os.Stdout, os.Stderr))
+		case os.Args[1] == "enable" || os.Args[1] == "disable" || os.Args[1] == "sync" || os.Args[1] == "status":
+			os.Exit(runManage(os.Args[1], os.Args[2:], os.Stdout, os.Stderr))
 		}
 	}
 	os.Exit(runCLI(os.Args))
 }
 
-// internal: the internal modes answer only to our own name and to the
-// agent's /proc/self/fd/N, never to a host-spawn shim.
+// internal: the internal modes answer only to our own name (the agent is
+// run by the payload's path), never to a host-spawn shim.
 func internal(argv0 string) bool {
-	return cli.KindOf(argv0) == cli.Ours || strings.HasPrefix(argv0, "/proc/self/fd/")
+	return cli.KindOf(argv0) == cli.Ours
 }
 
 func errorf(format string, a ...any) {
@@ -237,7 +236,7 @@ func forwardShell(args []string) int {
 	if sandbox.ValidName(name) {
 		refreshIfStale()
 		d := spawnconf.Route(sandbox.CurrentPolicy(), args[1:], cwd(), spawnconf.Facts{
-			File: name, PathSearch: true, EnvLocal: os.Getenv(names.Env("LOCAL")),
+			File: name, PathSearch: true,
 			SandboxHas: func(string) bool { return false },
 			HostHas:    func(string) bool { return true }, // hostRun asks
 		})
@@ -249,15 +248,6 @@ func forwardShell(args []string) int {
 	}
 	fmt.Fprintf(os.Stderr, "%s: %s: command not found\n", shell, name)
 	return exitNotFound
-}
-
-func listed(list, name string) bool {
-	for _, n := range strings.Split(list, ":") {
-		if n == name {
-			return true
-		}
-	}
-	return false
 }
 
 // answerWithin runs f, a request the preload library waits for, and
@@ -349,7 +339,7 @@ func askPolicy() int {
 		}
 		defer r.Done()
 		reply, err := r.Reply()
-		if err != nil || reply.Policy == "" {
+		if err != nil || reply.Kind != proto.None {
 			return 2
 		}
 		sandbox.CacheFromEnv().RecordReply("", reply)

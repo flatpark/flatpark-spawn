@@ -103,6 +103,7 @@ func TestPrivatePathsStayLocal(t *testing.T) {
 		{"private var tmp", []string{"cat", "/var/tmp/x"}, Local},
 		{"process substitution", []string{"cat", "/dev/fd/63"}, Local},
 		{"proc fd", []string{"cat", "/proc/self/fd/3"}, Local},
+		{"host view through /var/run", []string{"sh", "-c", "ln -s /var/run/host/etc/shells /etc/shells"}, Local},
 		{"flatpak-info", []string{"cat", "/.flatpak-info"}, Local},
 		{"host etc", []string{"cat", "/etc/os-release"}, Host},
 		{"home", []string{"cat", "/home/user/x"}, Host},
@@ -334,8 +335,8 @@ func TestSandboxOnlyMatchesHostEnv(t *testing.T) {
 	fdOnly := map[string]bool{"/dev/fd": true, "/proc/self/fd": true}
 	for _, p := range []string{
 		"/app", "/usr", "/bin", "/sbin", "/lib", "/lib64", "/lib32", "/tmp", "/var/tmp",
-		"/run/flatpak", "/run/host", "/.flatpak-info", "/dev/fd", "/proc/self/fd",
-		"/etc", "/home", "/opt", "/var", "/run/user",
+		"/run/flatpak", "/run/host", "/var/run/flatpak", "/var/run/host", "/.flatpak-info", "/dev/fd", "/proc/self/fd",
+		"/etc", "/home", "/opt", "/var", "/var/run", "/run/user",
 	} {
 		file := p + "/" + missingName
 		stays := func() bool { r, _, _ := Route(c, file, []string{file}, false); return r == Local }()
@@ -443,7 +444,7 @@ func TestCwdKeyMatchesGo(t *testing.T) {
 
 // TestShimDir: a file in the shim directory is routed as its bare name,
 // whichever way it was reached, and a shim never counts as the sandbox
-// having the command (the preload side of DESIGN.md, shim).
+// having the command (the preload side of README, Shims).
 func TestShimDir(t *testing.T) {
 	fs := newFS(t, nil, []string{"both"})
 	shims := filepath.Join(filepath.Dir(fs.appBin), "shims")
@@ -481,7 +482,7 @@ func TestShimDir(t *testing.T) {
 	lc := c
 	lc.Local = "nvim"
 	if r, _, lookups := Route(lc, shim, []string{shim}, false); r != Local || lookups != 0 {
-		t.Errorf("FLATPARK_SPAWN_LOCAL: got %d after %d lookups", r, lookups)
+		t.Errorf("local: got %d after %d lookups", r, lookups)
 	}
 	// Not the shim directory: an existing file stays an explicit choice.
 	nc := c
@@ -501,10 +502,10 @@ func TestShimDir(t *testing.T) {
 func TestPrivateRuleMatchesC(t *testing.T) {
 	corpus := []string{"", "/", "/app", "/app/", "/apps", "x/app", "/usr/lib", "-I/usr/include", "--prefix=/app",
 		"PATH=/usr/bin:$PATH", "(cd /tmp && ls)", "cat '/app/x'", "`/bin/x`", "{/lib}", "a,/lib64", "/lib32;x",
-		"/run/flatpak/bus", "/run/hostx", "/.flatpak-info", "/.flatpak-infox", "/dev/fd/63", "/proc/self/fd/3",
+		"/run/flatpak/bus", "/run/hostx", "/var/run/host/etc/shells", "/var/run/hostx", "/.flatpak-info", "/.flatpak-infox", "/dev/fd/63", "/proc/self/fd/3",
 		"/proc/self/fdx", "/var/tmp", "/var/tmpx", "https://example.com/app/x", "@/sbin", "x</tmp>", "/tmp|y", "/etc/hosts"}
 	pieces := []string{"/app", "/usr", "/bin", "/sbin", "/lib", "/lib64", "/lib32", "/tmp", "/var/tmp", "/run/flatpak",
-		"/run/host", "/.flatpak-info", "/dev/fd", "/proc/self/fd", "/", "x", " ", "\t", "'", "\"", "=", ":", ";", "(", ")",
+		"/run/host", "/var/run/host", "/var/run/flatpak", "/.flatpak-info", "/dev/fd", "/proc/self/fd", "/", "x", " ", "\t", "'", "\"", "=", ":", ";", "(", ")",
 		"`", ",", "<", ">", "|", "&", "@", "{", "}", "-", "a", "\n"}
 	seed := uint64(1)
 	next := func(n int) int {

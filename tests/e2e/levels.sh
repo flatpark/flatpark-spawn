@@ -1,7 +1,9 @@
 #!/bin/sh
-# The e2e checks of 0.3's levels (DESIGN.md, 级别) for one installed test
-# app; run.sh sets it up and runs it after matrix.sh. Usage:
-#   WORK=dir CFG=file BASECFG=yaml STATE=dir RUNDIR=dir levels.sh APP-ID
+# The e2e checks of the levels (README, Levels) for one installed test
+# app flatpark-spawn is on for; run.sh sets it up and runs it after
+# matrix.sh. Usage: levels.sh APP-ID, with run.sh's environment. Every
+# change of config.yaml is followed by `flatpark-spawn sync APP`, as set
+# and Parkland do it (setcfg).
 # Prints ok/FAIL/skip per check, and per group a count. Every flatpak run
 # is bounded by a timeout; every wait for another process too.
 #
@@ -16,11 +18,13 @@ APP=$1
 T=$WORK/levels-$APP
 mkdir -p "$T"
 P=/app/libexec/spawn-test/exec-probe
-SPAWN=/app/lib/flatpark-spawn/bin/flatpark-spawn
+SPAWN=${SPAWN:?run.sh sets SPAWN}
 HOSTBIN=$HOME/.local/bin
-CACHE=$RUNDIR/app/$APP/flatpark-spawn
+CACHE=$SROOT/apps/$APP
+SHIMS=$CACHE/shims-$V1
+STATE=$SROOT
 STATUS=$STATE/status/$APP.json
-WRONG=org.flatpark.SpawnE2E.Wrong
+WRONG=org.flatpark.FpsE2E.Wrong
 pass=0 failed=0 skipped=0
 group_name= gpass=0 gfailed=0 gskipped=0
 
@@ -58,7 +62,14 @@ runf() {
 }
 run() { runf "$APP" "$@"; }
 
-setcfg() { printf '%s\n' "$@" >"$CFG"; }
+# The file, then what set and Parkland do after a change: sync (policy,
+# shims, the override's entries for level full).
+setcfg() {
+    printf '%s\n' "$@" >"$CFG"
+    "$CTL" sync "$APP" >"$T/sync" 2>&1 || echo "       (flatpark-spawn sync failed: $(cat "$T/sync"))"
+}
+# The file alone, as a hand edit nobody synced (a running app's checks).
+editcfg() { printf '%s\n' "$@" >"$CFG"; }
 
 # expect NAME WANT CMD...: stdout exactly WANT, exit 0.
 expect() {
@@ -85,6 +96,20 @@ expect_enoent() {
         bad "$name" "want exit 111 and ENOENT, got $rc" "stdout: $(head -c 200 "$T/out")" "stderr: $(head -c 300 "$T/err")"
     fi
 }
+# expect_not_run NAME CMD...: nothing ran: ENOENT (111), or an automatic
+# shim's 127 "command not found".
+expect_not_run() {
+    name=$1
+    shift
+    run "$@" >"$T/out" 2>"$T/err"
+    rc=$?
+    if [ ! -s "$T/out" ] && { { [ "$rc" = 111 ] && grep -q 'No such file or directory' "$T/err"; } ||
+        { [ "$rc" = 127 ] && grep -q 'command not found' "$T/err"; }; }; then
+        ok "$name (exit $rc)"
+    else
+        bad "$name" "want exit 111/ENOENT or 127/command not found, got $rc" "stdout: $(head -c 200 "$T/out")" "stderr: $(head -c 300 "$T/err")"
+    fi
+}
 # expect_fail NAME RC PATTERN CMD...: exit RC, PATTERN on stderr, no stdout.
 expect_fail() {
     name=$1 want=$2 pat=$3
@@ -108,7 +133,7 @@ wait_for() {
     done
 }
 # In the app: wait for $GO (at most 30 s) before going on.
-GO=$WORK/config/go
+GO=$WORK/sig/go-$APP
 in_app_wait="i=0; while [ ! -e '$GO' ] && [ \$i -lt 300 ]; do sleep 0.1; i=\$((i+1)); done"
 
 host_os=$(cat /etc/os-release)
@@ -136,19 +161,21 @@ for LEVEL in off explicit listed fallback full; do
     setcfg "default: full" "apps:" "  $APP:" "    level: $LEVEL" \
         "    forward: [cat, fps-test-fwd, fps-test-local]" "    local: [fps-test-local]" "    shims: [fps-test-shimmed]"
     if [ "$LEVEL" = off ]; then
-        out=$(run sh -c 'env' 2>"$T/err" | grep -v '^FLATPARK_SPAWN_\(CONFIG\|STATE\)=')
-        if ! printf '%s\n' "$out" | grep -qE '^(FLATPARK_SPAWN_|LD_PRELOAD=|ZYPAK_LD_PRELOAD=|BASH_FUNC_)' && [ ! -s "$T/err" ] &&
-            ! printf '%s\n' "$out" | grep -q '^PATH=.*flatpark-spawn'; then
-            ok "off: enable.sh sets nothing (no FLATPARK_SPAWN_*, LD_PRELOAD, ZYPAK_LD_PRELOAD, BASH_FUNC_*, shims in PATH); no output"
+        # The switch is on (off is no level in Parkland, but spawnconf
+        # reads it): the library is there, routes nothing, no shims, no
+        # automatic shims in PATH, no output.
+        out=$(run /bin/sh -c 'echo "$PATH"; cat "$FLATPARK_SPAWN_CACHE/policy"' 2>"$T/err")
+        if printf '%s\n' "$out" | grep -qx 'level off' && ! printf '%s\n' "$out" | head -n1 | grep -qF "$SROOT" && [ ! -s "$T/err" ]; then
+            ok "off: policy level off after sync, no shim directories in PATH, no output"
         else
-            bad "off: enable.sh sets nothing" "$(printf '%s\n' "$out" | grep -E '^(FLATPARK|LD_|ZYPAK|BASH_FUNC|PATH)')" "stderr: $(cat "$T/err")"
+            bad "off: policy and PATH" "$out" "stderr: $(cat "$T/err")"
         fi
-        if [ ! -e "$CACHE/shims" ]; then ok "off: no shim directory"; else bad "off: no shim directory" "$(ls "$CACHE/shims")"; fi
+        if [ ! -e "$SHIMS" ]; then ok "off: no shim directory"; else bad "off: no shim directory" "$(ls "$SHIMS")"; fi
         expect_fail "off: flatpark-spawn CMD is refused (the app still has the permission)" 127 "level off" \
             $SPAWN fps-test-hostonly
     else
-        expect "$LEVEL: enable.sh set the preload" "1 /app/lib/flatpark-spawn/lib/libflatpark-spawn.so" \
-            sh -c 'echo "$FLATPARK_SPAWN_ENABLE $LD_PRELOAD"'
+        expect "$LEVEL: the override set the preload" "1 $SROOT/$V1/lib/libflatpark-spawn.so" \
+            /bin/sh -c 'echo "$FLATPARK_SPAWN_ENABLE $LD_PRELOAD"'
         expect "$LEVEL: flatpark-spawn CMD runs on the host" host-only-ok $SPAWN fps-test-hostonly
     fi
 
@@ -172,8 +199,6 @@ for LEVEL in off explicit listed fallback full; do
         expect_enoent "$LEVEL: fps-test-fwd (only the host, under forward) -> sandbox, ENOENT" $P execvp fps-test-fwd
     fi
     expect_enoent "$LEVEL: fps-test-local (under forward and local) -> sandbox, ENOENT" $P execvp fps-test-local
-    expect_enoent "$LEVEL: fps-test-fwd with FLATPARK_SPAWN_LOCAL=fps-test-fwd -> sandbox, ENOENT" \
-        env FLATPARK_SPAWN_LOCAL=fps-test-fwd $P execvp fps-test-fwd
 
     # An absolute path the sandbox does not have.
     if [ "$(at SSSHH)" = H ]; then
@@ -200,11 +225,11 @@ for LEVEL in off explicit listed fallback full; do
     # The shim, where the preload library is (by name) and where it is not.
     if [ "$LEVEL" = off ]; then
         expect_fail "off: no shim: sh without LD_PRELOAD does not find fps-test-shimmed" 127 "command not found" \
-            env -u LD_PRELOAD /bin/sh -c fps-test-shimmed
+            /usr/bin/env -u LD_PRELOAD /bin/sh -c fps-test-shimmed
         expect_enoent "off: execvp fps-test-shimmed -> ENOENT" $P execvp fps-test-shimmed
     else
         expect "$LEVEL: shim: sh without LD_PRELOAD runs fps-test-shimmed on the host" shimmed-ok \
-            env -u LD_PRELOAD /bin/sh -c fps-test-shimmed
+            /usr/bin/env -u LD_PRELOAD /bin/sh -c fps-test-shimmed
         expect "$LEVEL: shim: execvp fps-test-shimmed runs on the host" shimmed-ok $P execvp fps-test-shimmed
     fi
 done
@@ -212,13 +237,14 @@ done
 # ---- the default level ----
 group "default level"
 rm -f "$CFG"
+"$CTL" sync "$APP" >/dev/null 2>&1
 expect "no config.yaml: fallback, head (both sides) -> sandbox" "$sandbox_head" $P execvp head -n 99 /etc/os-release
 expect "no config.yaml: fallback, fps-test-hostonly (only the host) -> host" host-only-ok $P execvp fps-test-hostonly
 setcfg "default: listed" "apps:" "  org.example.Other: {level: full}"
 expect_enoent "default: listed, no apps.<id> for this app: fps-test-hostonly -> sandbox, ENOENT" $P execvp fps-test-hostonly
 expect "default: listed, no apps.<id>: flatpark-spawn CMD runs on the host" host-only-ok $SPAWN fps-test-hostonly
 setcfg "default: explicit" "shims: [fps-test-shimmed]"
-expect "default: explicit, global shims: the shim runs on the host" shimmed-ok env -u LD_PRELOAD /bin/sh -c fps-test-shimmed
+expect "default: explicit, global shims: the shim runs on the host" shimmed-ok /usr/bin/env -u LD_PRELOAD /bin/sh -c fps-test-shimmed
 
 # ---- changes while the app runs ----
 group "changes while the app runs"
@@ -226,12 +252,12 @@ group "changes while the app runs"
 # explicit `flatpark-spawn true`) brings the new policy; from then on.
 setcfg "default: explicit"
 rm -f "$GO"
-runf --filesystem="$WORK/config:ro" "$APP" sh -c "$P execvp fps-test-hostonly; echo rc=\$?
+runf --filesystem="$WORK/sig:ro" "$APP" /bin/sh -c "$P execvp fps-test-hostonly; echo rc=\$?
     $in_app_wait
     $SPAWN true; $P execvp fps-test-hostonly; echo rc=\$?" >"$T/live" 2>"$T/err" &
 live=$!
 wait_for "$T/live" '^rc=' || echo "       (the app did not get going within 30 s)"
-setcfg "default: full"
+editcfg "default: full"
 touch "$GO"
 wait "$live"
 if [ "$(tr '\n' ' ' <"$T/live")" = "rc=111 host-only-ok rc=0 " ]; then
@@ -244,15 +270,18 @@ fi
 # the agent it is no longer forwarded, the one under forward still is.
 setcfg "default: full"
 rm -f "$GO"
-runf --filesystem="$WORK/config:ro" "$APP" sh -c "$P execvp fps-test-hostonly; echo rc=\$?
+runf --filesystem="$WORK/sig:ro" "$APP" /bin/sh -c "$P execvp fps-test-hostonly; echo rc=\$?
     $in_app_wait
     $SPAWN true; $P execvp fps-test-hostonly; echo rc=\$?; $P execvp fps-test-fwd" >"$T/live" 2>"$T/err" &
 live=$!
 wait_for "$T/live" '^rc=' || echo "       (the app did not get going within 30 s)"
-setcfg "default: listed" "apps:" "  $APP:" "    forward: [fps-test-fwd]"
+editcfg "default: listed" "apps:" "  $APP:" "    forward: [fps-test-fwd]"
 touch "$GO"
 wait "$live"
-if [ "$(tr '\n' ' ' <"$T/live")" = "host-only-ok rc=0 rc=111 fwd-ok " ]; then
+# rc=127: the app started at full and keeps its automatic shims in PATH;
+# at listed the shim keeps the name in the sandbox, which lacks it.
+live=$(tr '\n' ' ' <"$T/live")
+if [ "$live" = "host-only-ok rc=0 rc=111 fwd-ok " ] || [ "$live" = "host-only-ok rc=0 rc=127 fwd-ok " ]; then
     ok "tightened (full -> listed) in a running app: at the next request to the agent the cached name stays in the sandbox"
 else
     bad "tightened in a running app" "got: $(tr '\n' ' ' <"$T/live")" "stderr: $(head -c 300 "$T/err")"
@@ -264,12 +293,12 @@ rm -f "$GO"
 # the `sleep` of the waiting loop), in real time.
 setcfg "default: full" "apps:" "  $APP:" "    level: listed"
 long_wait="i=0; while [ ! -e '$GO' ] && [ \$i -lt 500 ]; do sleep 0.1; i=\$((i+1)); done"
-runf --filesystem="$WORK/config:ro" "$APP" sh -c "$P execvp fps-test-hostonly; echo rc=\$?
+runf --filesystem="$WORK/sig:ro" "$APP" /bin/sh -c "$P execvp fps-test-hostonly; echo rc=\$?
     $long_wait
     $P execvp fps-test-hostonly; echo rc=\$?" >"$T/live" 2>"$T/err" &
 live=$!
 wait_for "$T/live" '^rc=' || echo "       (the app did not get going within 30 s)"
-setcfg "default: full" "apps:" "  $APP:" "    level: fallback"
+editcfg "default: full" "apps:" "  $APP:" "    level: fallback"
 changed=$(date +%s)
 i=0
 while ! grep -qx 'level fallback' "$CACHE/policy" 2>/dev/null && [ "$i" -lt 450 ]; do
@@ -289,12 +318,12 @@ rm -f "$GO"
 # The same for a name added to forward; the 30 s are made up by dating the
 # policy file back.
 setcfg "default: full" "apps:" "  $APP:" "    level: listed"
-runf --filesystem="$WORK/config:ro" "$APP" sh -c "$P execvp fps-test-hostonly; echo rc=\$?
+runf --filesystem="$WORK/sig:ro" "$APP" /bin/sh -c "$P execvp fps-test-hostonly; echo rc=\$?
     $in_app_wait
     $P execvp fps-test-hostonly; echo rc=\$?" >"$T/live" 2>"$T/err" &
 live=$!
 wait_for "$T/live" '^rc=' || echo "       (the app did not get going within 30 s)"
-setcfg "default: full" "apps:" "  $APP:" "    level: listed" "    forward: [fps-test-hostonly]"
+editcfg "default: full" "apps:" "  $APP:" "    level: listed" "    forward: [fps-test-hostonly]"
 touch -d '-40 seconds' "$CACHE/policy"
 touch "$GO"
 wait "$live"
@@ -315,8 +344,10 @@ rm -rf "$saved"
 run $P execvp fps-test-hostonly >/dev/null 2>&1
 if ls "$CACHE"/d/*/host/fps-test-hostonly >/dev/null 2>&1; then
     cp -a "$CACHE/d" "$saved"
+    # Synced: the new policy is in the sandbox (generation 0 until the
+    # agent answers), the old entries are put back.
     setcfg "default: full" "exclude_path: [~/.local/bin]"
-    run sh -c "/bin/rm -rf '$CACHE/d' && /bin/cp -a '$saved' '$CACHE/d' && exec $P execvp fps-test-hostonly" >"$T/out" 2>"$T/err"
+    run /bin/sh -c "/bin/rm -rf '$CACHE/d' && /bin/cp -a '$saved' '$CACHE/d' && exec $P execvp fps-test-hostonly" >"$T/out" 2>"$T/err"
     rc=$?
     if [ "$rc" = 127 ] && grep -q 'fps-test-hostonly: command not found' "$T/err" && [ ! -s "$T/out" ]; then
         ok "direct start: an entry of the old policy generation is not started directly; the agent says no (127)"
@@ -389,16 +420,16 @@ if [ -e "$STATUS" ] && ! grep -q '"fps-test-hostonly"\|"name": "head"' "$STATUS"
 else
     bad "status file: commands that ran" "$(head -c 600 "$STATUS" 2>&1)"
 fi
-real=${XDG_STATE_HOME:-$HOME/.local/state}/flatpark-spawn/status/$APP.json
-if [ ! -e "$real" ]; then ok "status file: written to FLATPARK_SPAWN_STATE, not $real"; else bad "status file" "$real exists"; fi
+real=${XDG_DATA_HOME:-$HOME/.local/share}/flatpak/flatpark-spawn/status/$APP.json
+if [ ! -e "$real" ]; then ok "status file: written below FLATPARK_SPAWN_ROOT, not $real"; else bad "status file" "$real exists"; fi
 # A change of the file reaches the status with the next request of a
 # running app (here: a broken file).
 rm -f "$GO"
-runf --filesystem="$WORK/config:ro" "$APP" sh -c "echo started; $in_app_wait; $SPAWN true" >"$T/live" 2>"$T/err" &
+runf --filesystem="$WORK/sig:ro" "$APP" /bin/sh -c "echo started; $in_app_wait; $SPAWN true" >"$T/live" 2>"$T/err" &
 live=$!
 wait_for "$T/live" '^started' || echo "       (the app did not get going within 30 s)"
 before=$(grep -c '"level": "listed"' "$STATUS" 2>/dev/null)
-setcfg "apps:" "  $APP: {level: nope}"
+editcfg "apps:" "  $APP: {level: nope}"
 touch "$GO"
 wait "$live"
 rm -f "$GO"
@@ -417,118 +448,84 @@ fresh=fps-test-appid-$$
 printf '#!/bin/sh\necho appid-ok\n' >"$HOSTBIN/$fresh"
 chmod 755 "$HOSTBIN/$fresh"
 rm -f "$STATE/status/$WRONG.json"
+# /usr/bin/env, not env: at level full a bare env would itself run on the
+# host (and flatpark-spawn there as a host program).
 expect "FLATPAK_ID of an app at level off, a lookup: .flatpak-info's id (level full) is used" appid-ok \
-    env FLATPAK_ID=$WRONG $P execvp "$fresh"
+    /usr/bin/env FLATPAK_ID=$WRONG $P execvp "$fresh"
 expect "FLATPAK_ID of an app at level off, flatpark-spawn CMD: .flatpak-info's id is used" host-only-ok \
-    env FLATPAK_ID=$WRONG $SPAWN fps-test-hostonly
+    /usr/bin/env FLATPAK_ID=$WRONG $SPAWN fps-test-hostonly
 if [ ! -e "$STATE/status/$WRONG.json" ] && [ -e "$STATUS" ]; then
     ok "the status file is the real app's, none for the id the sandbox claimed"
 else
     bad "status file of the claimed id" "$(ls "$STATE/status")"
 fi
 
-# ---- set / check APP-ID inside the app: done on the host ----
-group "set and check from the app"
-# As documented: flatpak run --command=flatpark-spawn APP set|check ...,
-# for another app's id. The host side writes the app's config.yaml (CFG,
-# forwarded as FLATPARK_SPAWN_CONFIG) and calls the flatpak named by
-# FLATPARK_SPAWN_FLATPAK: the real one, in a Flatpak user directory of the
-# run's own, so no real override is touched.
-TARGET=org.flatpark.SpawnE2E.Target
-FPU=$WORK/flatpak-user-$APP
-ISO=$WORK/flatpak-iso-$APP
-rm -rf "$FPU" "$FPU-system" "$FPU-config"
-real_flatpak=/usr/bin/flatpak
-[ -x "$real_flatpak" ] || real_flatpak=$(command -v flatpak)
-{
-    echo '#!/bin/sh'
-    echo "export FLATPAK_USER_DIR='$FPU' FLATPAK_SYSTEM_DIR='$FPU-system' FLATPAK_CONFIG_DIR='$FPU-config'"
-    echo "exec '$real_flatpak' \"\$@\""
-} >"$ISO"
-chmod 755 "$ISO"
-OVR=$FPU/overrides/$TARGET
-cli() { runf --env=FLATPARK_SPAWN_FLATPAK="$ISO" "$@"; }
+# ---- set / check APP-ID: on the host; in the app they say so ----
+group "set and check on the host"
+# set and check APP-ID work on the host only (0.4's cleanup took out the
+# in-app path through HostCommand): the host's flatpark-spawn writes
+# ROOT/config.yaml and looks the target up in the run's Flatpak user
+# directory, where it is not switched on. In the app they print one line:
+# run the payload's command on the host, or use Parkland; exit 2.
+TARGET=org.flatpark.FpsE2E.Target
 setcfg "# a comment set keeps" "$BASECFG"
+obefore=$(ls "$FPU/overrides")
 
-cli --command=flatpark-spawn "$APP" set $TARGET level=listed forward+=node >"$T/out" 2>"$T/err"
+"$CTL" set $TARGET level=listed forward+=node >"$T/out" 2>"$T/err"
 rc=$?
 if [ "$rc" = 0 ] && [ "$(head -n 1 "$CFG")" = "# a comment set keeps" ] && grep -qx "$BASECFG" "$CFG" &&
     grep -qx "  $TARGET:" "$CFG" && grep -qx "    level: listed" "$CFG" &&
-    grep -qx "    forward: \[node\]" "$CFG" && grep -qx 'org.freedesktop.Flatpak=talk' "$OVR" 2>/dev/null; then
-    ok "set in the app, for another app: config.yaml written on the host (comment kept), talk-name granted in the override"
+    grep -qx "    forward: \[node\]" "$CFG" && grep -q "^$TARGET: flatpark-spawn is off for it" "$T/out" &&
+    [ "$(ls "$FPU/overrides")" = "$obefore" ]; then
+    ok "set on the host, for an app that is off: config.yaml written (comment kept), no override touched, said so"
 else
-    bad "set in the app" "exit $rc" "config: $(tr '\n' '|' <"$CFG")" "override: $(tr '\n' '|' <"$OVR" 2>&1)" \
+    bad "set on the host" "exit $rc" "config: $(tr '\n' '|' <"$CFG")" "overrides: $(ls "$FPU/overrides" | tr '\n' ' ')" \
         "stdout: $(head -c 300 "$T/out")" "stderr: $(head -c 300 "$T/err")"
 fi
 
-out=$(cli --command=flatpark-spawn "$APP" check $TARGET 2>"$T/err")
+out=$("$CTL" check $TARGET 2>"$T/err")
 rc=$?
 if [ "$rc" = 0 ] && echo "$out" | grep -q "^  level      listed (from apps.$TARGET.level)\$" &&
-    echo "$out" | grep -q "^  forward    node\$" && echo "$out" | grep -q "^config: .*/config/config.yaml (found)\$"; then
-    ok "check APP-ID in the app: the host's view of that app"
+    echo "$out" | grep -q "^  forward    node\$" && echo "$out" | grep -q "^config: .*/root/config.yaml (found)\$" &&
+    echo "$out" | grep -q "^  switch     off"; then
+    ok "check APP-ID on the host: that app's level, lists and switch"
 else
-    bad "check APP-ID in the app" "exit $rc" "$out" "stderr: $(head -c 300 "$T/err")"
+    bad "check APP-ID on the host" "exit $rc" "$out" "stderr: $(head -c 300 "$T/err")"
 fi
 
+# set for this app itself: synced on the host (no home below full).
+"$CTL" set "$APP" level=fallback >"$T/out" 2>"$T/err"
+rc=$?
+if [ "$rc" = 0 ] && grep -q "^$APP: synced (level fallback" "$T/out" && ! grep -q 'home;' "$FPU/overrides/$APP"; then
+    ok "set on the host, for an app that is on: synced (level fallback, no home in its override)"
+else
+    bad "set for an app that is on" "exit $rc" "stdout: $(head -c 300 "$T/out")" "override: $(tr '\n' '|' <"$FPU/overrides/$APP")"
+fi
+"$CTL" set "$APP" level=default >/dev/null 2>&1
+
+# In the app: one line, exit 2, nothing written.
 sum=$(cksum <"$CFG")
-cli --command=flatpark-spawn "$APP" set $TARGET level=bogus >"$T/out" 2>"$T/err"
-rc=$?
-if [ "$rc" = 2 ] && grep -q 'unknown level' "$T/err" && [ "$(cksum <"$CFG")" = "$sum" ]; then
-    ok "set in the app: the host side's exit status (2) and stderr come through"
-else
-    bad "exit status through" "exit $rc" "stderr: $(head -c 300 "$T/err")"
-fi
+for sub in "set $TARGET level=full" "check $TARGET" "enable $TARGET"; do
+    # shellcheck disable=SC2086
+    run flatpark-spawn $sub >"$T/out" 2>"$T/err"
+    rc=$?
+    cmd=${sub%% *}
+    if [ "$rc" = 2 ] && [ ! -s "$T/out" ] && [ "$(wc -l <"$T/err")" = 1 ] &&
+        grep -qF "flatpark-spawn: $cmd works on the host: run \`$SPAWN $cmd ...\` there, or use Parkland" "$T/err" &&
+        [ "$(cksum <"$CFG")" = "$sum" ]; then
+        ok "flatpark-spawn $cmd in the app: exit 2, one line naming the host command and Parkland; nothing written"
+    else
+        bad "flatpark-spawn $cmd in the app" "exit $rc" "stdout: $(head -c 300 "$T/out")" "stderr: $(head -c 300 "$T/err")"
+    fi
+done
 
-cli --command=flatpark-spawn "$APP" set $TARGET level=off >"$T/out" 2>"$T/err"
-rc=$?
-if [ "$rc" = 0 ] && grep -qx 'org.freedesktop.Flatpak=none' "$OVR" 2>/dev/null && grep -qx "    level: off" "$CFG"; then
-    ok "set level=off in the app: talk-name removed in the override"
-else
-    bad "set level=off in the app" "exit $rc" "override: $(tr '\n' '|' <"$OVR" 2>&1)" "stderr: $(head -c 300 "$T/err")"
-fi
-
-# Without the talk-name the app cannot reach the host: exit 2, and what to
-# run instead; nothing written.
-sum=$(cksum <"$CFG")
-osum=$(cksum <"$OVR" 2>&1)
-cli --no-talk-name=org.freedesktop.Flatpak --command=flatpark-spawn "$APP" set $TARGET level=full >"$T/out" 2>"$T/err"
-rc=$?
-if [ "$rc" = 2 ] && [ ! -s "$T/out" ] &&
-    grep -qF "  flatpak override --user --talk-name=org.freedesktop.Flatpak $APP" "$T/err" &&
-    grep -qF "  flatpak run --talk-name=org.freedesktop.Flatpak --command=flatpark-spawn $APP set $TARGET level=full" "$T/err" &&
-    awk '/^  flatpak run /{r=NR} /^  flatpak override /{o=NR} END{exit !(r && o && r < o)}' "$T/err" &&
-    grep -qF "(that also switches flatpark-spawn on for $APP from then on" "$T/err" &&
-    [ "$(cksum <"$CFG")" = "$sum" ] && [ "$(cksum <"$OVR" 2>&1)" = "$osum" ]; then
-    ok "set without the talk-name: exit 2, first flatpak run --talk-name for one run, then the override and what it also does; nothing written"
-else
-    bad "set without the talk-name" "exit $rc" "stdout: $(head -c 300 "$T/out")" "stderr: $(head -c 600 "$T/err")"
-fi
-cli --no-talk-name=org.freedesktop.Flatpak --command=flatpark-spawn "$APP" check $TARGET >"$T/out" 2>"$T/err"
-rc=$?
-if [ "$rc" = 2 ] && grep -qF "flatpark-spawn: check: cannot reach the host from $APP" "$T/err"; then
-    ok "check APP-ID without the talk-name: exit 2 with the same advice"
-else
-    bad "check APP-ID without the talk-name" "exit $rc" "stderr: $(head -c 300 "$T/err")"
-fi
-
-# The other way the advice gives: the permission for this one run.
-cli --no-talk-name=org.freedesktop.Flatpak --talk-name=org.freedesktop.Flatpak --command=flatpark-spawn "$APP" \
-    set $TARGET level=full >"$T/out" 2>"$T/err"
-rc=$?
-if [ "$rc" = 0 ] && grep -qx "    level: full" "$CFG"; then
-    ok "flatpak run --talk-name=... for one run, as the advice says: works"
-else
-    bad "one-off --talk-name" "exit $rc" "stderr: $(head -c 300 "$T/err")"
-fi
-
-# check without an id keeps its in-app behaviour.
-out=$(run "$SPAWN" check 2>"$T/err")
+# check without an id keeps its in-app behaviour (through the agent).
+out=$(run flatpark-spawn check 2>"$T/err")
 if echo "$out" | grep -q "^this app .*($APP, from " && echo "$out" | grep -q "^in this app ("; then
-    ok "check without an id in the app: unchanged (this app's level and shims)"
+    ok "check without an id in the app: this app's level and shims, from the host"
 else
     bad "check without an id" "$out" "stderr: $(head -c 300 "$T/err")"
 fi
-rm -rf "$FPU" "$FPU-system" "$FPU-config" "$ISO"
 
 end_group
 setcfg "$BASECFG"

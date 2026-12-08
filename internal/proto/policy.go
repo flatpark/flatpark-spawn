@@ -6,21 +6,36 @@ import (
 	"strings"
 )
 
-// Policy is an app's policy as the sandbox caches it: the policy file
-// below the cache directory (names.CachePolicy), which the preload library
-// reads (preload/route.h, fps_policy_*) and the command too. The agent
-// sends it with every answer; one field per line:
+// Policy is an app's policy: the policy file in the app's directory
+// (ROOT/apps/<app>/policy, names.CachePolicy), which the agent writes on
+// the host (internal/policyfile) and the preload library (preload/route.h,
+// fps_policy_*) and the command read in the sandbox. One field per line:
 //
+//	format <n>                        (PolicyFormat; none means 1)
 //	gen <generation>
 //	level <off|explicit|listed|fallback|full>
 //	forward <name or absolute path>   (any number)
 //	local <name>                      (any number)
 type Policy struct {
+	// Format is the file's format version ("" read as "1").
+	Format  string
 	Gen     string
 	Level   string
 	Forward []string
 	Local   []string
 }
+
+// PolicyFormat is the policy file's format this version writes and
+// reads. A file of another format (another version's agent wrote it) is
+// read as no policy, level explicit, and refreshed: this version's agent
+// then writes it again. The preload library checks the same
+// (route.h's FPS_POLICY_FORMAT; internal/routetest compares them). A
+// change the old readers would misread takes a new number; new lines
+// they skip do not.
+const PolicyFormat = "1"
+
+// KnownFormat: the file is of PolicyFormat (no format line counts as 1).
+func (p Policy) KnownFormat() bool { return p.Format == "" || p.Format == PolicyFormat }
 
 // MaxPolicy bounds the policy file: the preload library reads it into a
 // buffer of this size, and treats a longer file as level explicit.
@@ -39,8 +54,10 @@ func (p Policy) body() string {
 	return b.String()
 }
 
-// Text is the policy file's content.
-func (p Policy) Text() string { return "gen " + p.Gen + "\n" + p.body() }
+// Text is the policy file's content, of PolicyFormat.
+func (p Policy) Text() string {
+	return "format " + PolicyFormat + "\ngen " + p.Gen + "\n" + p.body()
+}
 
 // WithGen sets Gen from the configuration file's fingerprint and the
 // policy itself: it changes with the file, so that the sandbox drops what
@@ -62,6 +79,10 @@ func ParsePolicy(text string) Policy {
 			continue
 		}
 		switch k {
+		case "format":
+			if p.Format == "" {
+				p.Format = v
+			}
 		case "gen":
 			p.Gen = v
 		case "level":

@@ -12,10 +12,9 @@ import (
 )
 
 // The status file (spawnconf.Status) of the app a request comes from:
-// written in full at the app's start (probe), and again by any later
-// request that finds it made under another policy generation (the
-// configuration changed), with what that request knows without running
-// the login shell. Failing to write it never stops a request.
+// written by the first request that finds none, or one made under another
+// policy generation (the configuration changed), with what that request
+// knows without running the login shell. Failing to write it never stops a request.
 
 // statusGeneration is the generation the app's status file was made with
 // ("" when there is none).

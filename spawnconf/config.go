@@ -1,15 +1,16 @@
 // Package spawnconf is flatpark-spawn's host configuration,
-// $XDG_CONFIG_HOME/flatpark-spawn/config.yaml, and what follows from it:
+// ROOT/config.yaml (ROOT: ~/.local/share/flatpak/flatpark-spawn, see
+// RootPath), and what follows from it:
 // the policy of one app (Resolve), where one command goes under that
 // policy (Route), and the status file the host agent writes (ReadStatus).
 // Pure Go, no cgo; besides the standard library it needs only
-// gopkg.in/yaml.v3. The FlatPark manager and flatpark-spawn itself use it.
+// gopkg.in/yaml.v3. Parkland and flatpark-spawn itself use it.
 //
 //	default: fallback              # the level of an app without apps.<id>
 //	use_login_shell_path: true     # the login shell's PATH first
 //	include_path: [/opt/tools/bin] # then these, in order
 //	exclude_path: [/snap/bin]      # never searched, nor run from
-//	shims: [nvim]                  # links made in the sandbox at app start
+//	shims: [nvim]                  # links in the app's shim directory
 //	local: []                      # names that always stay in the sandbox
 //	apps:
 //	  com.visualstudio.code:
@@ -43,7 +44,7 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-// FileName is the configuration's name below $XDG_CONFIG_HOME/flatpark-spawn.
+// FileName is the configuration's name below ROOT.
 const FileName = "config.yaml"
 
 // Keys, in the order the documentation lists them.
@@ -67,12 +68,13 @@ var (
 )
 
 // Level is how much of an app's normal operation goes to the host; see
-// DESIGN.md, 级别. Only Off versus the others is a security boundary.
+// README, Levels. Only Off versus the others is a security boundary.
 type Level string
 
 const (
-	// Off: nothing; enable.sh sets nothing up and the agent denies every
-	// request. The real switch is the app's talk-name permission.
+	// Off: nothing; the preload library routes nothing and the agent
+	// denies every request. The real switch is the app's override
+	// (deploy): Parkland shows no level off, only the switch.
 	Off Level = "off"
 	// Explicit: only shims and explicit calls (flatpark-spawn CMD,
 	// host-spawn) run on the host.
@@ -171,13 +173,9 @@ func FormatProblem(file string, p Problem) string {
 	return fmt.Sprintf("%s: %s", file, p.Msg)
 }
 
-// Path is where the configuration is read from on the host:
-// FLATPARK_SPAWN_CONFIG when it is an absolute path (tests, trying a file
-// out), else $XDG_CONFIG_HOME/flatpark-spawn/config.yaml, else
-// ~/.config/.... Inside a sandbox use HostPaths.
-func Path(env func(string) string) string {
-	return configPath(env, false)
-}
+// Path is where the configuration is read from: ROOT/config.yaml
+// (HostPaths, RootPath).
+func Path(env func(string) string) string { return HostPaths(env).Config }
 
 // Load reads file. A missing file is the defaults with exists false; a
 // file that cannot be used is an *Error (or the read error) and the

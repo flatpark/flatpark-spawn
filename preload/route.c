@@ -7,17 +7,19 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-/* Two lists, for two questions; see DESIGN.md "沙箱私有路径".
+/* Two lists, for two questions; see README, "Routing".
  *
  * private_prefixes: an exec whose arguments or cwd name one of these stays
  * local (if the sandbox has the command). The command would read the
  * sandbox's file; the host has a different one there, or none. /usr, /bin
- * and /lib* are on it: the runtime's tree is not the host's. /etc is
+ * and /lib* are on it: the runtime's tree is not the host's. /var/run is
+ * the sandbox's link to /run, so /var/run/host is /run/host (VS Code's
+ * launcher: `ln -s /var/run/host/etc/shells /etc/shells`). /etc is
  * deliberately absent. */
 static const char *const private_prefixes[] = {
     "/app", "/usr", "/bin", "/sbin", "/lib", "/lib64", "/lib32",
-    "/tmp", "/var/tmp", "/run/flatpak", "/run/host", "/.flatpak-info",
-    "/dev/fd", "/proc/self/fd", NULL,
+    "/tmp", "/var/tmp", "/run/flatpak", "/run/host", "/var/run/flatpak",
+    "/var/run/host", "/.flatpak-info", "/dev/fd", "/proc/self/fd", NULL,
 };
 
 /* sandbox_only_prefixes: an explicit absolute exec target that is missing in
@@ -28,14 +30,14 @@ static const char *const private_prefixes[] = {
  * is also in private_prefixes. internal/sandbox's envPrivate is the same
  * list minus the fd paths (TestSandboxOnlyMatchesHostEnv). */
 static const char *const sandbox_only_prefixes[] = {
-    "/app", "/tmp", "/var/tmp", "/run/flatpak", "/run/host", "/.flatpak-info",
-    "/dev/fd", "/proc/self/fd", NULL,
+    "/app", "/tmp", "/var/tmp", "/run/flatpak", "/run/host", "/var/run/flatpak",
+    "/var/run/host", "/.flatpak-info", "/dev/fd", "/proc/self/fd", NULL,
 };
 
 /* Everything below runs on the exec path, also in the child of a fork in a
  * multithreaded process and in vfork children: no malloc, no stdio, no
  * locks; only the async-signal-safe string functions of POSIX.1-2008 TC2
- * and plain system calls (stat, access). See DESIGN.md "async-signal-safety".
+ * and plain system calls (stat, access). See README, "The exec path".
  * And little stack: no array larger than a few hundred bytes (paths are
  * built in ctx->buf); internal/preloadtest's TestStackBound adds up the
  * frames. */
@@ -146,7 +148,7 @@ int fps_is_path_candidate(const struct fps_ctx *ctx, const char *file, char *con
 
 /* Whether the n bytes at dir name the same directory as shim, trailing
  * slashes aside (no symlinks are resolved: the shim directory is the
- * literal path enable.sh put in PATH). */
+ * literal path the override names and the constructor puts in PATH). */
 static int is_shim_dir(const struct fps_ctx *ctx, const char *dir, size_t n) {
     const char *shim = ctx->shim_dir;
     if (!shim || shim[0] != '/') return 0;
@@ -226,16 +228,31 @@ int fps_policy_has(const char *policy, const char *key, const char *value) {
     return 0;
 }
 
+int fps_policy_format_known(const char *policy) {
+    static const char key[] = "format ";
+    for (const char *line = policy; line && *line;) {
+        const char *eol = strchr(line, '\n');
+        size_t len = eol ? (size_t)(eol - line) : strlen(line);
+        if (len > sizeof(key) - 1 && strncmp(line, key, sizeof(key) - 1) == 0)
+            return len == sizeof(key) - 1 + sizeof(FPS_POLICY_FORMAT) - 1 &&
+                   strncmp(line + sizeof(key) - 1, FPS_POLICY_FORMAT, sizeof(FPS_POLICY_FORMAT) - 1) == 0;
+        if (!eol) break;
+        line = eol + 1;
+    }
+    return 1;
+}
+
 int fps_policy_level(const char *policy) {
     static const char *const names[] = {"off", "explicit", "listed", "fallback", "full"};
+    if (!fps_policy_format_known(policy)) return FPS_LEVEL_EXPLICIT;
     for (int l = FPS_LEVEL_OFF; l <= FPS_LEVEL_FULL; l++)
         if (fps_policy_has(policy, "level", names[l])) return l;
     return FPS_LEVEL_EXPLICIT;
 }
 
-/* local: FLATPARK_SPAWN_LOCAL and the policy's local names. */
+/* local: the policy's local names. */
 static int keeps_local(const struct fps_ctx *ctx, const char *name) {
-    return fps_list_has(ctx->local_list, name) || fps_policy_has(ctx->policy, "local", name);
+    return fps_policy_has(ctx->policy, "local", name);
 }
 
 /* forward: a bare name by name; an absolute path by itself or by its
@@ -280,9 +297,16 @@ static enum fps_route host_first(const struct fps_ctx *ctx, const char *name,
 /* A bare name, by level: explicit keeps it; listed forwards only what
  * forward names; fallback runs the sandbox's own copy first (forward
  * names aside); full is host_first. */
+/* The command's own names (route.h): never routed, by name or as a link
+ * in the shim directory. In the app they are its own links; the host's
+ * copy (a tarball's, rpak's) is another program. */
+static int is_cmd_name(const char *name) {
+    return strcmp(name, FPS_CMD_NAME) == 0 || strncmp(name, FPS_CMD_COMPAT, sizeof(FPS_CMD_COMPAT) - 1) == 0;
+}
+
 static enum fps_route route_name(const struct fps_ctx *ctx, const char *name,
                                  char *const argv[], const char **target) {
-    if (!fps_valid_name(name) || keeps_local(ctx, name)) return FPS_LOCAL;
+    if (!fps_valid_name(name) || is_cmd_name(name) || keeps_local(ctx, name)) return FPS_LOCAL;
     int local = -1;
     switch (ctx->level) {
     case FPS_LEVEL_LISTED:
@@ -312,7 +336,7 @@ enum fps_route fps_route_exec(const struct fps_ctx *ctx, const char *file,
     if (!strchr(file, '/')) return route_name(ctx, file, argv, target);
     /* Relative paths depend on a directory the host may not share. */
     if (file[0] != '/') return FPS_LOCAL;
-    /* A shim (enable.sh's directory of links to the command, first in
+    /* A shim (the app's directory of links to the command, first in
      * PATH): route the name, as if the caller had asked for it bare, by
      * whatever way it reached the file (execvp's own search, Python's and
      * bash's candidates, or a path a program found on disk). Where the
@@ -321,7 +345,7 @@ enum fps_route fps_route_exec(const struct fps_ctx *ctx, const char *file,
      * they are routed as at full. */
     if (fps_in_shim_dir(ctx, file)) {
         const char *name = fps_base_name(file);
-        if (keeps_local(ctx, name)) return FPS_LOCAL;
+        if (is_cmd_name(name) || keeps_local(ctx, name)) return FPS_LOCAL;
         return host_first(ctx, name, argv, -1, target);
     }
     if (!path_search && fps_is_path_candidate(ctx, file, argv))

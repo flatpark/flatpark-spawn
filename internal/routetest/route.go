@@ -12,7 +12,7 @@ void rt_set_shim_dir(const char *dir);
 void rt_set_policy(const char *text);
 int rt_policy_level(const char *text);
 int rt_lookups(void);
-int rt_route(const char *path, const char *local, const char *cache_host, const char *cache_none,
+int rt_route(const char *path, const char *cache_host, const char *cache_none,
              const char *cwd, int tmp_shared, long long now, const char *file, char **argv,
              int path_search, char *target, int target_len);
 int rt_mentions_private(const char *arg, int tmp_shared);
@@ -20,10 +20,17 @@ int rt_is_private(const char *path, int tmp_shared);
 int rt_cache_state(const char *cache_host, const char *cache_none, long long now,
                    const char *name, int local);
 void rt_cwd_key(const char *cwd, char *out);
+static const char *rt_cmd_name(void) { return FPS_CMD_NAME; }
+static const char *rt_cmd_compat(void) { return FPS_CMD_COMPAT; }
+static const char *rt_policy_format(void) { return FPS_POLICY_FORMAT; }
+int rt_policy_format_known(const char *text);
 */
 import "C"
 
-import "unsafe"
+import (
+	"strings"
+	"unsafe"
+)
 
 // Route constants and TTLs from route.h.
 const (
@@ -47,10 +54,24 @@ const (
 	PolicyRefreshS  = int64(C.FPS_POLICY_REFRESH)
 )
 
+// CmdName and CmdCompat are route.h's FPS_CMD_NAME and FPS_CMD_COMPAT.
+func CmdName() string   { return C.GoString(C.rt_cmd_name()) }
+func CmdCompat() string { return C.GoString(C.rt_cmd_compat()) }
+
+// PolicyFormat is route.h's FPS_POLICY_FORMAT.
+func PolicyFormat() string { return C.GoString(C.rt_policy_format()) }
+
+// PolicyFormatKnown runs fps_policy_format_known.
+func PolicyFormatKnown(text string) bool {
+	c := C.CString(text)
+	defer C.free(unsafe.Pointer(c))
+	return C.rt_policy_format_known(c) != 0
+}
+
 // Ctx is the input of one decision.
 type Ctx struct {
 	Path      string // sandbox PATH
-	Local     string // FLATPARK_SPAWN_LOCAL
+	Local     string // ':'-separated names the policy keeps local (local lines)
 	CacheHost string // "" for no cache
 	CacheNone string
 	Cwd       string
@@ -86,6 +107,15 @@ func b2i(b bool) C.int {
 // Route runs fps_route_exec. It returns the route, the host target and how
 // many times the host was asked.
 func Route(c Ctx, file string, argv []string, pathSearch bool) (int, string, int) {
+	if c.Local != "" {
+		// Kept local by the policy (the only local list since 0.4).
+		if c.Policy == "" {
+			c.Policy = "gen 1\nlevel full\n"
+		}
+		for _, n := range strings.Split(c.Local, ":") {
+			c.Policy += "local " + n + "\n"
+		}
+	}
 	host := cstr(c.HostHas)
 	C.rt_reset(host)
 	free(host)
@@ -98,6 +128,15 @@ func Route(c Ctx, file string, argv []string, pathSearch bool) (int, string, int
 	cargv := C.malloc(C.size_t(len(argv)+1) * C.size_t(unsafe.Sizeof(uintptr(0))))
 	defer C.free(cargv)
 	slots := unsafe.Slice((**C.char)(cargv), len(argv)+1)
+	if c.Local != "" {
+		// Kept local by the policy (the only local list since 0.4).
+		if c.Policy == "" {
+			c.Policy = "gen 1\nlevel full\n"
+		}
+		for _, n := range strings.Split(c.Local, ":") {
+			c.Policy += "local " + n + "\n"
+		}
+	}
 	for i, a := range argv {
 		slots[i] = C.CString(a)
 	}
@@ -107,15 +146,15 @@ func Route(c Ctx, file string, argv []string, pathSearch bool) (int, string, int
 			C.free(unsafe.Pointer(slots[i]))
 		}
 	}()
-	strs := []*C.char{cstr(c.Path), cstr(c.Local), cstr(c.CacheHost), cstr(c.CacheNone), cstr(c.Cwd), cstr(file)}
+	strs := []*C.char{cstr(c.Path), cstr(c.CacheHost), cstr(c.CacheNone), cstr(c.Cwd), cstr(file)}
 	defer func() {
 		for _, s := range strs {
 			free(s)
 		}
 	}()
 	var target [4096]C.char
-	r := C.rt_route(strs[0], strs[1], strs[2], strs[3], strs[4], b2i(c.TmpShared), C.longlong(c.Now),
-		strs[5], (**C.char)(cargv), b2i(pathSearch), &target[0], C.int(len(target)))
+	r := C.rt_route(strs[0], strs[1], strs[2], strs[3], b2i(c.TmpShared), C.longlong(c.Now),
+		strs[4], (**C.char)(cargv), b2i(pathSearch), &target[0], C.int(len(target)))
 	return int(r), C.GoString(&target[0]), int(C.rt_lookups())
 }
 

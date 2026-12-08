@@ -11,6 +11,7 @@ import (
 
 	"golang.org/x/sys/unix"
 
+	"github.com/flatpark/flatpark-spawn/internal/names"
 	"github.com/flatpark/flatpark-spawn/internal/proto"
 	"github.com/flatpark/flatpark-spawn/spawnconf"
 )
@@ -37,7 +38,7 @@ func TestAgentLevels(t *testing.T) {
 	run := func(via string, args ...string) agentResult {
 		t.Helper()
 		return runAgentWith(t, agentRun{args: args, loginPath: login, seedCwd: cwd, config: cfg,
-			flags: []string{AppArg + testApp, ViaArg + via, StateArg + state}})
+			root: state, flags: []string{AppArg + testApp, ViaArg + via}})
 	}
 	type q struct {
 		via, mode, name string
@@ -52,7 +53,7 @@ func TestAgentLevels(t *testing.T) {
 			} else {
 				r = run(c.via, ModeExec, cwd, c.name, c.name)
 			}
-			pol := proto.ParsePolicy(r.reply.Policy)
+			pol := proto.ParsePolicy(r.policy)
 			if pol.Level != level || pol.Gen == "" {
 				t.Errorf("%s %s %s %s: policy %+v", level, c.via, c.mode, c.name, pol)
 			}
@@ -130,14 +131,14 @@ func TestAgentStatusFile(t *testing.T) {
 	run := func(app string, args ...string) agentResult {
 		t.Helper()
 		return runAgentWith(t, agentRun{args: args, loginPath: login, seedCwd: cwd, config: cfg,
-			flags: []string{AppArg + app, ViaArg + ViaAuto, StateArg + state}})
+			root: state, flags: []string{AppArg + app, ViaArg + ViaAuto}})
 	}
 	body := "shims: [nvim, rg]\napps:\n  " + testApp + ":\n    level: listed\n    forward: [git, gh, /opt/none/x]\n"
 	if err := os.WriteFile(cfg, []byte(body), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if r := run(testApp, ModeProbe, cwd); r.reply.Kind != proto.Report {
-		t.Fatalf("probe: %+v", r)
+	if r := run(testApp, ModePolicy, cwd); r.reply.Kind != proto.None {
+		t.Fatalf("policy: %+v", r)
 	}
 	st, err := paths.ReadStatus(testApp)
 	if err != nil {
@@ -165,7 +166,7 @@ func TestAgentStatusFile(t *testing.T) {
 		t.Error("an unchanged configuration rewrote the status file")
 	}
 	if r := runAgentWith(t, agentRun{args: []string{ModeExec, cwd, "cat", "cat"}, loginPath: login, seedCwd: cwd, config: cfg,
-		flags: []string{AppArg + testApp, ViaArg + ViaExplicit, StateArg + state}}); r.stdout != "ran-cat\n" {
+		root: state, flags: []string{AppArg + testApp, ViaArg + ViaExplicit}}); r.stdout != "ran-cat\n" {
 		t.Fatalf("explicit exec: %+v", r)
 	}
 	if b, _ := os.ReadFile(paths.StatusFile(testApp)); strings.Contains(string(b), "cat") || mtime() != before {
@@ -181,17 +182,17 @@ func TestAgentStatusFile(t *testing.T) {
 		t.Fatalf("after a broken change: %+v %v", st, err)
 	}
 	// No status for an app without a (valid) id, nor for another app.
-	run("", ModeProbe, cwd)
+	run("", ModePolicy, cwd)
 	if _, err := paths.ReadStatus("org.example.Other"); !errors.Is(err, fs.ErrNotExist) {
 		t.Errorf("other app: %v", err)
 	}
-	// A state directory that cannot be written does not stop a request.
-	blocked := filepath.Join(t.TempDir(), "file")
-	if err := os.WriteFile(blocked, nil, 0o644); err != nil {
+	// A status directory that cannot be written does not stop a request.
+	blocked := t.TempDir()
+	if err := os.WriteFile(filepath.Join(blocked, spawnconf.StatusDir), nil, 0o644); err != nil {
 		t.Fatal(err)
 	}
 	r := runAgentWith(t, agentRun{args: []string{ModeExec, cwd, "cat", "cat"}, loginPath: login, seedCwd: cwd,
-		config: cfg + ".none", flags: []string{AppArg + testApp, StateArg + blocked}})
+		config: cfg + ".none", root: blocked, flags: []string{AppArg + testApp}})
 	if r.stdout != "ran-cat\n" || r.stderr != "" {
 		t.Fatalf("unwritable state: %+v", r)
 	}
@@ -260,13 +261,53 @@ func TestAgentPolicyMode(t *testing.T) {
 			t.Fatal(err)
 		}
 		r := runAgentWith(t, agentRun{args: []string{ModePolicy, cwd}, seedCwd: cwd, shell: shell, config: cfg,
-			flags: []string{AppArg + testApp, StateArg + t.TempDir()}})
-		pol := proto.ParsePolicy(r.reply.Policy)
+			root: t.TempDir(), flags: []string{AppArg + testApp}})
+		pol := proto.ParsePolicy(r.policy)
 		if r.status != 0 || r.reply.Kind != proto.None || pol.Level != tc.level || pol.Gen == "" || r.stderr != "" {
 			t.Errorf("%q: %+v, policy %+v", tc.body, r, pol)
 		}
 	}
 	if _, err := os.Stat(mark); err == nil {
 		t.Error("a policy refresh ran the login shell")
+	}
+}
+
+// TestAgentWritesPolicy: the agent writes the app's policy file itself, on
+// the host (ROOT/apps/<app>/policy, the sandbox's path too), of this
+// version's format, before it answers; the reply carries no policy. Not
+// for an app without its directory (not switched on).
+func TestAgentWritesPolicy(t *testing.T) {
+	login := t.TempDir()
+	writeExe(t, login, "git", "#!/bin/sh\n")
+	cwd := t.TempDir()
+	root := t.TempDir()
+	cfg := filepath.Join(root, spawnconf.FileName)
+	if err := os.WriteFile(cfg, []byte("default: listed\napps:\n  "+testApp+": {forward: [git]}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	appDir := filepath.Join(root, names.AppsDir, testApp)
+	// A lookup cache of an earlier generation: emptied with the new policy.
+	if err := os.MkdirAll(filepath.Join(appDir, names.CacheCwd, "old"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	r := runAgentWith(t, agentRun{args: []string{ModeLookup, cwd, "git"}, loginPath: login, seedCwd: cwd,
+		root: root, flags: []string{AppArg + testApp, ViaArg + ViaAuto}})
+	pol := proto.ParsePolicy(r.policy)
+	if r.reply.Kind != proto.Found || !strings.HasPrefix(r.policy, "format 1\ngen ") || pol.Level != "listed" ||
+		strings.Join(pol.Forward, ",") != "git" || !strings.HasSuffix(r.reply.Gen, "."+pol.Gen) {
+		t.Fatalf("%+v, policy %q", r.reply, r.policy)
+	}
+	if _, err := os.Stat(filepath.Join(appDir, names.CacheCwd, "old")); err == nil {
+		t.Error("the lookup cache of the old generation survived")
+	}
+	// Not switched on: nothing written.
+	other := t.TempDir()
+	if err := os.WriteFile(filepath.Join(other, spawnconf.FileName), []byte("default: full\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runAgentWith(t, agentRun{args: []string{ModePolicy, cwd}, seedCwd: cwd, root: other,
+		flags: []string{AppArg + testApp}, noAppDir: true})
+	if _, err := os.Stat(filepath.Join(other, names.AppsDir)); err == nil {
+		t.Error("wrote below ROOT for an app that is not switched on")
 	}
 }

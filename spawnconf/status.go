@@ -3,6 +3,7 @@ package spawnconf
 import (
 	"encoding/json"
 	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 )
@@ -13,7 +14,7 @@ const StatusDir = "status"
 
 // Status is what the host agent last found for one app, written to
 // <state>/status/<app-id>.json (atomically) for `flatpark-spawn check` and
-// the FlatPark manager, which runs sandboxed and cannot look on the host
+// Parkland, which runs sandboxed and cannot look on the host
 // itself. It records lookups and the configuration's state, never the
 // commands that ran. Fields are only ever added.
 type Status struct {
@@ -39,12 +40,22 @@ type Lookup struct {
 	Missing bool   `json:"missing,omitempty"`
 }
 
-// Paths are flatpark-spawn's files on the host.
+// Paths are flatpark-spawn's files on the host, all below ROOT
+// (README, The switch and the payload): the Flatpak user directory's flatpark-spawn/,
+// which Flatpak hides from every app.
 type Paths struct {
-	// Config is config.yaml.
+	// Root is ROOT.
+	Root string
+	// Config is ROOT/config.yaml.
 	Config string
-	// State is the state directory; the status files are below it.
+	// State is the directory the status files are below: ROOT, with
+	// ROOT/status/<app-id>.json.
 	State string
+}
+
+// PathsIn are the paths below root.
+func PathsIn(root string) Paths {
+	return Paths{Root: root, Config: filepath.Join(root, FileName), State: root}
 }
 
 // StatusFile is the status file of an app ("" for an invalid id).
@@ -57,7 +68,7 @@ func (p Paths) StatusFile(appID string) string {
 
 // ReadStatus reads an app's status file. A missing file is an error
 // satisfying errors.Is(err, fs.ErrNotExist): the agent has not run for the
-// app (or not since 0.3).
+// app (or not since 0.4).
 func (p Paths) ReadStatus(appID string) (Status, error) {
 	file := p.StatusFile(appID)
 	if file == "" {
@@ -77,44 +88,93 @@ func (p Paths) ReadStatus(appID string) (Status, error) {
 // ReadStatus reads an app's status file where HostPaths(os.Getenv) puts it.
 func ReadStatus(appID string) (Status, error) { return HostPaths(os.Getenv).ReadStatus(appID) }
 
-// HostPaths locates config.yaml and the state directory on the host, from
-// this process's environment, inside a sandbox as well (the FlatPark
-// manager): there the host's XDG directories are HOST_XDG_CONFIG_HOME and
-// HOST_XDG_STATE_HOME (Flatpak sets them when the host has them), else the
-// defaults below $HOME, which is the same path inside and out.
-// FLATPARK_SPAWN_CONFIG (a file) and FLATPARK_SPAWN_STATE (a directory),
-// when absolute, take precedence (tests).
-func HostPaths(env func(string) string) Paths {
-	sandboxed := env("FLATPAK_ID") != ""
-	return Paths{Config: configPath(env, sandboxed), State: statePath(env, sandboxed)}
+// HostPaths locates ROOT and the files below it from this process's
+// environment, on the host and inside a sandbox (Parkland) alike
+// (RootPath).
+func HostPaths(env func(string) string) Paths { return PathsIn(RootPath(env)) }
+
+// RootPath is ROOT: FLATPARK_SPAWN_ROOT when it is an absolute path
+// (tests, and the apps flatpark-spawn is switched on for, whose override
+// names it), else FlatpakUserDir/flatpark-spawn.
+func RootPath(env func(string) string) string {
+	if p := env(envName("ROOT")); filepath.IsAbs(p) {
+		return filepath.Clean(p)
+	}
+	return filepath.Join(FlatpakUserDir(env), projectName)
 }
 
-// StatePath is the state directory as the agent on the host uses it:
-// FLATPARK_SPAWN_STATE, else $XDG_STATE_HOME/flatpark-spawn, else
-// ~/.local/state/flatpark-spawn.
-func StatePath(env func(string) string) string { return statePath(env, false) }
-
-func xdgDir(env func(string) string, name, fallback string, sandboxed bool) string {
-	key := name
-	if sandboxed {
-		key = "HOST_" + name
-	}
-	if d := env(key); filepath.IsAbs(d) {
+// FlatpakUserDir is the user's Flatpak installation as flatpak on the host
+// finds it: FLATPAK_USER_DIR, else $XDG_DATA_HOME/flatpak, else
+// ~/.local/share/flatpak. Inside a sandbox (FLATPAK_ID set) the host's
+// XDG_DATA_HOME is HOST_XDG_DATA_HOME (Flatpak sets it when the host has
+// one); $HOME is the same path inside and out.
+func FlatpakUserDir(env func(string) string) string {
+	if d := env("FLATPAK_USER_DIR"); filepath.IsAbs(d) {
 		return filepath.Clean(d)
 	}
-	return filepath.Join(env("HOME"), fallback)
+	key := "XDG_DATA_HOME"
+	if env("FLATPAK_ID") != "" {
+		key = "HOST_XDG_DATA_HOME"
+	}
+	if d := env(key); filepath.IsAbs(d) {
+		return filepath.Join(d, "flatpak")
+	}
+	return filepath.Join(env("HOME"), ".local/share/flatpak")
 }
 
-func configPath(env func(string) string, sandboxed bool) string {
-	if p := env(envName("CONFIG")); filepath.IsAbs(p) {
-		return filepath.Clean(p)
+// LegacyConfigPath is where 0.2 and 0.3 kept config.yaml on the host:
+// $XDG_CONFIG_HOME/flatpark-spawn/config.yaml, else ~/.config/....
+func LegacyConfigPath(env func(string) string) string {
+	dir := env("XDG_CONFIG_HOME")
+	if !filepath.IsAbs(dir) {
+		dir = filepath.Join(env("HOME"), ".config")
 	}
-	return filepath.Join(xdgDir(env, "XDG_CONFIG_HOME", ".config", sandboxed), projectName, FileName)
+	return filepath.Join(dir, projectName, FileName)
 }
 
-func statePath(env func(string) string, sandboxed bool) string {
-	if p := env(envName("STATE")); filepath.IsAbs(p) {
-		return filepath.Clean(p)
+// MigrateConfig moves a config.yaml of 0.3 into ROOT, on the host: when
+// ROOT/config.yaml does not exist and the old file does, the old file is
+// copied (a temporary file, then rename) and renamed to config.yaml.moved.
+// It does nothing inside a sandbox, and nothing when FLATPARK_SPAWN_ROOT
+// names another ROOT (a test's must never take the user's file). moved
+// tells whether it moved one.
+func MigrateConfig(env func(string) string) (moved bool, err error) {
+	if env("FLATPAK_ID") != "" || env(envName("ROOT")) != "" {
+		return false, nil
 	}
-	return filepath.Join(xdgDir(env, "XDG_STATE_HOME", ".local/state", sandboxed), projectName)
+	dst := HostPaths(env).Config
+	if _, err := os.Lstat(dst); !errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	src := LegacyConfigPath(env)
+	b, err := os.ReadFile(src)
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
+		return false, err
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(dst), "."+FileName+".*.tmp")
+	if err != nil {
+		return false, err
+	}
+	_, err = tmp.Write(b)
+	if cerr := tmp.Close(); err == nil {
+		err = cerr
+	}
+	if err == nil {
+		// Not over a file another process has made meanwhile.
+		err = os.Link(tmp.Name(), dst)
+	}
+	os.Remove(tmp.Name())
+	if errors.Is(err, fs.ErrExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return true, os.Rename(src, src+".moved")
 }

@@ -16,31 +16,54 @@ import (
 // setWorld runs this test binary as flatpark-spawn on the host, with
 // everything it may touch in a temporary directory: HOME, the XDG
 // directories, and the Flatpak installations and overrides
-// (FLATPAK_USER_DIR, FLATPAK_SYSTEM_DIR, FLATPAK_CONFIG_DIR). The flatpak it
-// calls is FLATPARK_SPAWN_FLATPAK: /usr/bin/flatpak itself (never PATH's
-// flatpak, which may be rpak) or a fake.
+// (FLATPAK_USER_DIR, FLATPAK_SYSTEM_DIR, FLATPAK_CONFIG_DIR); ROOT is the
+// default below FLATPAK_USER_DIR. The flatpak it calls is
+// FLATPARK_SPAWN_FLATPAK, a fake. The binary is a copy in a payload
+// directory (bin/, lib/, VERSION), which enable deploys.
 type setWorld struct {
 	root, bin, config, state, user string
 	env                            []string
 }
 
-func newSetWorld(t *testing.T, flatpak string) setWorld {
+// fakeFlatpak logs its arguments; `info -m ID` prints $FAKE/meta/ID and
+// `info --show-permissions ID` $FAKE/perms/ID (not installed without the
+// first).
+const fakeFlatpak = `#!/bin/sh
+echo "$*" >> "$FAKE/log"
+case "$1 $2" in
+"info -m") [ -f "$FAKE/meta/$3" ] && exec cat "$FAKE/meta/$3" ;;
+"info --show-permissions") [ -f "$FAKE/meta/$3" ] && { cat "$FAKE/meta/$3"; cat "$FAKE/perms/$3" 2>/dev/null; exit 0; } ;;
+esac
+echo "error: $3 not installed" >&2
+exit 1
+`
+
+const testVersion = "0.4.0"
+
+const permsTalk = "[Session Bus Policy]\norg.freedesktop.Flatpak=talk\n"
+
+func newSetWorld(t *testing.T) setWorld {
 	t.Helper()
 	root := t.TempDir()
-	w := setWorld{root: root, bin: filepath.Join(root, "bin", "flatpark-spawn"),
-		config: filepath.Join(root, "config", "flatpark-spawn", "config.yaml"),
-		state:  filepath.Join(root, "state", "flatpark-spawn"),
-		user:   filepath.Join(root, "flatpak-user")}
-	self, err := os.Executable()
+	fake := filepath.Join(root, "flatpak")
+	if err := os.WriteFile(fake, []byte(fakeFlatpak), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	user := filepath.Join(root, "flatpak-user")
+	w := setWorld{root: root, bin: filepath.Join(root, "payload", "bin", "flatpark-spawn"),
+		config: filepath.Join(user, "flatpark-spawn", "config.yaml"),
+		state:  filepath.Join(user, "flatpark-spawn"),
+		user:   user}
+	self, err := os.ReadFile(mustExecutable(t))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.MkdirAll(filepath.Dir(w.bin), 0o755); err != nil {
+	w.write(t, w.bin, string(self))
+	if err := os.Chmod(w.bin, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink(self, w.bin); err != nil {
-		t.Fatal(err)
-	}
+	w.write(t, filepath.Join(root, "payload", "lib", "libflatpark-spawn.so"), "lib")
+	w.write(t, filepath.Join(root, "payload", "VERSION"), testVersion+"\n")
 	w.env = []string{
 		"FPS_RUN_MAIN=1", "LC_ALL=C", "PATH=/usr/bin:/bin", "SHELL=/bin/sh",
 		"HOME=" + filepath.Join(root, "home"),
@@ -51,11 +74,23 @@ func newSetWorld(t *testing.T, flatpak string) setWorld {
 		"FLATPAK_USER_DIR=" + w.user,
 		"FLATPAK_SYSTEM_DIR=" + filepath.Join(root, "flatpak-system"),
 		"FLATPAK_CONFIG_DIR=" + filepath.Join(root, "flatpak-config"),
-		"FLATPARK_SPAWN_FLATPAK=" + flatpak,
+		"FLATPARK_SPAWN_FLATPAK=" + fake,
 		"FAKE=" + root,
 	}
 	return w
 }
+
+func mustExecutable(t *testing.T) string {
+	t.Helper()
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return self
+}
+
+// newFakeWorld is newSetWorld (the name the tests used before 0.4).
+func newFakeWorld(t *testing.T) setWorld { return newSetWorld(t) }
 
 func (w setWorld) run(t *testing.T, args ...string) (string, string, int) {
 	t.Helper()
@@ -84,12 +119,29 @@ func (w setWorld) write(t *testing.T, file, body string) {
 	}
 }
 
+// install makes the fake flatpak know app, with metadata md.
+func (w setWorld) install(t *testing.T, app, md string) {
+	t.Helper()
+	w.write(t, filepath.Join(w.root, "meta", app), md)
+	if err := os.MkdirAll(filepath.Join(w.user, "app", app, "current"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func (w setWorld) override(app string) string { return filepath.Join(w.user, "overrides", app) }
+
 func read(t *testing.T, file string) string {
 	t.Helper()
 	b, err := os.ReadFile(file)
 	if err != nil {
 		t.Fatal(err)
 	}
+	return string(b)
+}
+
+func (w setWorld) log(t *testing.T) string {
+	b, _ := os.ReadFile(filepath.Join(w.root, "log"))
+	os.Remove(filepath.Join(w.root, "log"))
 	return string(b)
 }
 
@@ -106,181 +158,181 @@ apps:
     forward: [git]
 `
 
-// With the real flatpak: the override file gets the talk-name and loses it.
-func TestSetRealFlatpak(t *testing.T) {
-	const flatpak = "/usr/bin/flatpak"
-	if _, err := os.Stat(flatpak); err != nil {
-		t.Skip("no /usr/bin/flatpak")
-	}
-	w := newSetWorld(t, flatpak)
+const appMeta = "[Application]\nname=com.example.App\n\n[Environment]\nZYPAK_LD_PRELOAD=/app/lib/z.so\n"
+
+// The switch from the command line: enable deploys the payload and
+// writes the override, set re-applies it, disable takes it out again.
+func TestEnableSetDisable(t *testing.T) {
+	w := newSetWorld(t)
 	w.write(t, w.config, userConfig)
-	override := filepath.Join(w.user, "overrides", "com.example.App")
+	w.install(t, "com.example.App", appMeta)
+	root := w.state
+	override := w.override("com.example.App")
 	if !strings.HasPrefix(override, os.TempDir()) {
 		t.Fatalf("not isolated: %s", override)
 	}
 
-	out, errs, code := w.run(t, "set", "com.example.App", "level=listed", "forward+=gh")
+	out, errs, code := w.run(t, "enable", "com.example.App")
 	if code != 0 {
-		t.Fatalf("%d %s %s", code, out, errs)
-	}
-	want := userConfig + "  com.example.App:\n    level: listed\n    forward: [gh]\n"
-	if got := read(t, w.config); got != want {
-		t.Fatalf("config:\n%s", got)
-	}
-	if got := read(t, override); !strings.Contains(got, "[Session Bus Policy]\norg.freedesktop.Flatpak=talk\n") {
-		t.Fatalf("override:\n%s", got)
-	}
-	if !strings.Contains(out, "+ gh") || !strings.Contains(out, "permission: flatpak override --user --talk-name=org.freedesktop.Flatpak com.example.App") {
-		t.Errorf("output:\n%s", out)
-	}
-
-	// A list alone leaves the permission alone.
-	st, _ := os.Stat(override)
-	if _, errs, code := w.run(t, "set", "com.example.App", "shims-=nvim"); code != 0 {
-		t.Fatal(errs)
-	}
-	if st2, _ := os.Stat(override); !st2.ModTime().Equal(st.ModTime()) {
-		t.Error("the override changed for a list")
-	}
-	if got := read(t, w.config); !strings.HasSuffix(got, "    forward: [gh]\n    shims: [-nvim]\n") {
-		t.Fatalf("config:\n%s", got)
-	}
-
-	out, errs, code = w.run(t, "set", "com.example.App", "level=off")
-	if code != 0 {
-		t.Fatalf("%d %s %s", code, out, errs)
-	}
-	if got := read(t, override); !strings.Contains(got, "org.freedesktop.Flatpak=none\n") {
-		t.Fatalf("override:\n%s", got)
-	}
-	if !strings.Contains(out, "switched off") {
-		t.Errorf("output:\n%s", out)
-	}
-
-	// Back to the default level, the app still configured (its lists):
-	// the permission again.
-	if _, errs, code := w.run(t, "set", "com.example.App", "level=default"); code != 0 {
-		t.Fatal(errs)
-	}
-	if got := read(t, override); !strings.Contains(got, "org.freedesktop.Flatpak=talk\n") {
-		t.Fatalf("override:\n%s", got)
-	}
-	// The rest of the file never changed.
-	if got := read(t, w.config); !strings.HasPrefix(got, userConfig) {
-		t.Fatalf("config:\n%s", got)
-	}
-}
-
-// fakeFlatpak logs its arguments; `info --show-permissions ID` prints
-// $FAKE/perms/ID (not installed without it); override fails while
-// $FAKE/fail exists.
-const fakeFlatpak = `#!/bin/sh
-echo "$*" >> "$FAKE/log"
-case "$1" in
---installations) echo "$FAKE/system"; exit 0 ;;
-info) [ -f "$FAKE/perms/$3" ] && exec cat "$FAKE/perms/$3"; echo "error: $3 not installed" >&2; exit 1 ;;
-override) [ -f "$FAKE/fail" ] && { echo boom >&2; exit 1; }; exit 0 ;;
-esac
-exit 1
-`
-
-const permsTalk = "[Context]\nshared=network;\n\n[Session Bus Policy]\norg.freedesktop.Flatpak=talk\n"
-
-func newFakeWorld(t *testing.T) setWorld {
-	t.Helper()
-	root := t.TempDir()
-	fake := filepath.Join(root, "flatpak")
-	if err := os.WriteFile(fake, []byte(fakeFlatpak), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	return newSetWorld(t, fake)
-}
-
-func (w setWorld) log(t *testing.T) string {
-	b, _ := os.ReadFile(filepath.Join(w.root, "log"))
-	os.Remove(filepath.Join(w.root, "log"))
-	return string(b)
-}
-
-func TestSetPermission(t *testing.T) {
-	w := newFakeWorld(t)
-	w.write(t, w.config, userConfig)
-	w.write(t, filepath.Join(w.root, "perms", "com.example.Editor"), permsTalk)
-
-	// Has it already: no override.
-	out, errs, code := w.run(t, "set", "com.example.Editor", "level=full")
-	if code != 0 || !strings.Contains(out, "permission: has org.freedesktop.Flatpak already") {
 		t.Fatalf("%d\n%s%s", code, out, errs)
 	}
-	if l := w.log(t); strings.Contains(l, "override") {
-		t.Errorf("log: %s", l)
-	}
-
-	out, _, code = w.run(t, "set", "com.example.Editor", "level=off")
-	if l := w.log(t); code != 0 || !strings.Contains(l, "override --user --no-talk-name=org.freedesktop.Flatpak com.example.Editor\n") {
-		t.Fatalf("%d %s\nlog: %s", code, out, l)
-	}
-
-	// The permission from the whole session bus survives --no-talk-name.
-	w.write(t, filepath.Join(w.root, "perms", "com.example.Bus"), "[Context]\nsockets=wayland;session-bus;\n")
-	out, _, _ = w.run(t, "set", "com.example.Bus", "level=off")
-	if !strings.Contains(out, "! com.example.Bus still reaches org.freedesktop.Flatpak") {
-		t.Errorf("session-bus: %s", out)
-	}
-
-	// A list for an app without the permission: a hint, no override.
-	w.write(t, filepath.Join(w.root, "perms", "com.example.Bare"), "[Context]\nshared=network;\n")
-	w.log(t)
-	out, _, _ = w.run(t, "set", "com.example.Bare", "forward+=git")
-	if !strings.Contains(out, "has no --talk-name=org.freedesktop.Flatpak") || strings.Contains(w.log(t), "override") {
-		t.Errorf("hint: %s", out)
-	}
-
-	// flatpak fails after the file was written: said so, exit 1.
-	w.write(t, filepath.Join(w.root, "fail"), "")
-	out, errs, code = w.run(t, "set", "com.example.New", "level=listed")
-	if code != 1 || !strings.Contains(errs, "config.yaml was changed, but the permission was not") ||
-		!strings.Contains(errs, "run it yourself: flatpak override --user --talk-name=org.freedesktop.Flatpak com.example.New") {
-		t.Fatalf("%d\n%s%s", code, out, errs)
-	}
-	if !strings.Contains(read(t, w.config), "  com.example.New:\n    level: listed\n") {
-		t.Error("config not written")
-	}
-}
-
-func TestSetDefaultMismatch(t *testing.T) {
-	w := newFakeWorld(t)
-	w.write(t, w.config, userConfig)
-	ext := "[Application]\nname=x\n\n[Extension org.flatpark.Spawn]\ndirectory=lib/flatpark-spawn\n"
-	for dir, apps := range map[string][]string{w.user: {"com.example.Spawned", "com.example.Plain", "com.example.Editor"},
-		filepath.Join(w.root, "system"): {"com.example.System"}} {
-		for _, id := range apps {
-			md := ext
-			if id == "com.example.Plain" {
-				md = "[Application]\nname=x\n"
-			}
-			w.write(t, filepath.Join(dir, "app", id, "current", "active", "metadata"), md)
-			w.write(t, filepath.Join(w.root, "perms", id), permsTalk)
+	got := read(t, override)
+	for _, want := range []string{
+		"filesystems=" + root + "/" + testVersion + ":ro;" + root + "/apps/com.example.App:create;\n",
+		"[Session Bus Policy]\norg.freedesktop.Flatpak=talk\n",
+		"FLATPARK_SPAWN_ENABLE=1\n", "FLATPARK_SPAWN_TALK=1\n", "FLATPARK_SPAWN_ROOT=" + root + "\n",
+		"LD_PRELOAD=" + root + "/" + testVersion + "/lib/libflatpark-spawn.so\n",
+		"ZYPAK_LD_PRELOAD=" + root + "/" + testVersion + "/lib/libflatpark-spawn.so:/app/lib/z.so\n",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("override: no %q in\n%s", want, got)
 		}
 	}
-	out, errs, code := w.run(t, "set", "--default", "level=off")
-	if code != 0 {
-		t.Fatalf("%d %s %s", code, out, errs)
+	if strings.Contains(got, "home;") {
+		t.Errorf("home below full:\n%s", got)
 	}
-	// Editor has a level of its own; Plain does not use flatpark-spawn.
-	want := "Permission and level no longer match (set a level for each, which also sets its permission):\n" +
-		"  com.example.Spawned: level off, has --talk-name=org.freedesktop.Flatpak\n" +
-		"  com.example.System: level off, has --talk-name=org.freedesktop.Flatpak\n"
-	if !strings.HasSuffix(out, want) || !strings.Contains(out, "default: fallback → off") {
-		t.Fatalf("output:\n%s", out)
+	if b, err := os.ReadFile(filepath.Join(root, testVersion, "bin", "flatpark-spawn")); err != nil || len(b) == 0 {
+		t.Errorf("payload not deployed: %v", err)
 	}
-	if l := w.log(t); strings.Contains(l, "override") {
-		t.Errorf("--default changed a permission: %s", l)
+	if p := read(t, filepath.Join(root, "apps", "com.example.App", "policy")); p != "format 1\ngen 0\nlevel fallback\n" {
+		t.Errorf("policy %q", p)
 	}
-	// Back: nothing newly inconsistent.
-	out, _, _ = w.run(t, "set", "--default", "level=fallback")
-	if strings.Contains(out, "no longer match") {
+	if l, err := os.Readlink(filepath.Join(root, "apps", "com.example.App", "shims-"+testVersion, "nvim")); err != nil ||
+		l != filepath.Join(root, testVersion, "bin", "flatpark-spawn") {
+		t.Errorf("shim: %q %v", l, err)
+	}
+	if !strings.Contains(out, "flatpark-spawn on for com.example.App: payload 0.4.0, level fallback") || !strings.Contains(out, "Restart com.example.App") {
 		t.Errorf("output:\n%s", out)
+	}
+
+	// Level full: home and /tmp; back to listed: gone again.
+	out, errs, code = w.run(t, "set", "com.example.App", "level=full")
+	if code != 0 || !strings.Contains(read(t, override), ";home;/tmp;\n") || !strings.Contains(read(t, override), "FLATPARK_SPAWN_FS=home,/tmp\n") ||
+		!strings.Contains(out, "now sees home, /tmp") {
+		t.Fatalf("full: %d\n%s%s\n%s", code, out, errs, read(t, override))
+	}
+	if p := read(t, filepath.Join(root, "apps", "com.example.App", "policy")); p != "format 1\ngen 0\nlevel full\n" {
+		t.Errorf("policy %q", p)
+	}
+	out, _, code = w.run(t, "set", "com.example.App", "level=listed", "forward+=gh")
+	if code != 0 || strings.Contains(read(t, override), "home;") || strings.Contains(read(t, override), "FLATPARK_SPAWN_FS") ||
+		!strings.Contains(out, "no longer sees home, /tmp") {
+		t.Fatalf("listed: %d\n%s\n%s", code, out, read(t, override))
+	}
+	if p := read(t, filepath.Join(root, "apps", "com.example.App", "policy")); p != "format 1\ngen 0\nlevel listed\nforward gh\n" {
+		t.Errorf("policy %q", p)
+	}
+	// set no longer touches a talk-name.
+	if strings.Contains(w.log(t), "override") {
+		t.Error("set ran flatpak override")
+	}
+
+	out, _, code = w.run(t, "status")
+	if code != 0 || !strings.Contains(out, "com.example.App  listed    payload 0.4.0") {
+		t.Errorf("status: %d\n%s", code, out)
+	}
+
+	cfg := read(t, w.config)
+	out, errs, code = w.run(t, "disable", "com.example.App")
+	if code != 0 {
+		t.Fatalf("%d\n%s%s", code, out, errs)
+	}
+	if _, err := os.Stat(override); err == nil {
+		t.Errorf("override left:\n%s", read(t, override))
+	}
+	if _, err := os.Stat(filepath.Join(root, "apps", "com.example.App")); err == nil {
+		t.Error("the app's directory left")
+	}
+	if read(t, w.config) != cfg {
+		t.Error("disable changed config.yaml")
+	}
+	// set for an app that is off: a note.
+	if out, _, _ := w.run(t, "set", "com.example.App", "level=full"); !strings.Contains(out, "com.example.App: flatpark-spawn is off for it (flatpark-spawn enable com.example.App") {
+		t.Errorf("off: %s", out)
+	}
+}
+
+func TestEnableLevelOffAndMigration(t *testing.T) {
+	w := newSetWorld(t)
+	// A 0.3 config.yaml, default: off: moved into ROOT, and the app gets
+	// level fallback.
+	legacy := filepath.Join(w.root, "config", "flatpark-spawn", "config.yaml")
+	w.write(t, legacy, "# old\ndefault: off\n")
+	w.install(t, "com.example.App", "[Application]\nname=x\n\n[Session Bus Policy]\norg.freedesktop.Flatpak=talk\n")
+	out, errs, code := w.run(t, "enable", "com.example.App")
+	if code != 0 {
+		t.Fatalf("%d\n%s%s", code, out, errs)
+	}
+	if got := read(t, w.config); got != "# old\ndefault: off\napps:\n  com.example.App:\n    level: fallback\n" {
+		t.Errorf("config:\n%s", got)
+	}
+	if _, err := os.Stat(legacy); err == nil {
+		t.Error("the old file is still there")
+	}
+	if read(t, legacy+".moved") != "# old\ndefault: off\n" {
+		t.Error("no config.yaml.moved")
+	}
+	if !strings.Contains(out, "moved ") || !strings.Contains(out, "apps.com.example.App.level: fallback (it was at level off)") {
+		t.Errorf("output:\n%s", out)
+	}
+	// The manifest has the talk-name: the override does not.
+	if got := read(t, w.override("com.example.App")); strings.Contains(got, "Session Bus Policy") || strings.Contains(got, "FLATPARK_SPAWN_TALK") {
+		t.Errorf("override:\n%s", got)
+	}
+}
+
+func TestManageErrorsAndStatus(t *testing.T) {
+	w := newSetWorld(t)
+	if out, _, code := w.run(t, "enable", "--help"); code != 0 || !strings.Contains(out, "Usage:") {
+		t.Errorf("help: %d", code)
+	}
+	for _, args := range [][]string{{"enable"}, {"enable", "a", "b"}, {"enable", "nope"}, {"disable"}, {"status", "x.y.Z"}} {
+		if _, errs, code := w.run(t, args...); code != 2 || !strings.Contains(errs, "flatpark-spawn: "+args[0]+": ") {
+			t.Errorf("%v: %d %s", args, code, errs)
+		}
+	}
+	if _, errs, code := w.run(t, "enable", "com.example.Missing"); code != 1 || !strings.Contains(errs, "not installed") {
+		t.Errorf("not installed: %d %s", code, errs)
+	}
+	if out, _, code := w.run(t, "status"); code != 0 || !strings.Contains(out, "apps: none") {
+		t.Errorf("status, none: %d %s", code, out)
+	}
+	// Leftovers: a payload that is gone, an app that is gone.
+	w.install(t, "com.example.App", appMeta)
+	if _, errs, code := w.run(t, "enable", "com.example.App"); code != 0 {
+		t.Fatal(errs)
+	}
+	os.RemoveAll(filepath.Join(w.state, testVersion))
+	os.RemoveAll(filepath.Join(w.user, "app", "com.example.App"))
+	out, _, code := w.run(t, "status")
+	if code != 1 || !strings.Contains(out, "✗ com.example.App: its override points at") || !strings.Contains(out, "✗ com.example.App: not installed") ||
+		!strings.Contains(out, "flatpark-spawn disable com.example.App removes its entries") {
+		t.Errorf("status: %d\n%s", code, out)
+	}
+	// sync after a hand edit.
+	w.write(t, w.config, "default: full\n")
+	if out, errs, code := w.run(t, "sync"); code != 0 || !strings.Contains(out, "com.example.App: synced (level full") {
+		t.Errorf("sync: %d %s %s", code, out, errs)
+	}
+	if p := read(t, filepath.Join(w.state, "apps", "com.example.App", "policy")); p != "format 1\ngen 0\nlevel full\n" {
+		t.Errorf("policy %q", p)
+	}
+	if _, errs, code := w.run(t, "sync", "com.example.Other"); code != 1 || !strings.Contains(errs, "not switched on") {
+		t.Errorf("sync of an app that is off: %d %s", code, errs)
+	}
+}
+
+// In a sandbox the switch is refused: it is the host's.
+func TestManageInSandbox(t *testing.T) {
+	info := filepath.Join(t.TempDir(), ".flatpak-info")
+	if err := os.WriteFile(info, []byte("[Application]\nname=x\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	defer func(old string) { flatpakInfo = old }(flatpakInfo)
+	flatpakInfo = info
+	var out, errb bytes.Buffer
+	if code := runManage("enable", []string{"com.example.App"}, &out, &errb); code != 2 || !strings.Contains(errb.String(), "works on the host") {
+		t.Errorf("%d %s", code, errb.String())
 	}
 }
 
@@ -318,61 +370,35 @@ func TestSetErrors(t *testing.T) {
 	}
 }
 
-// Inside an app that cannot reach the host (no talk-name; here no session
-// bus at all): exit 2, with the two ways to give it the permission.
-func TestSetInSandboxNoHost(t *testing.T) {
+// Inside an app, set and check APP-ID are the host's: one sentence with the
+// host command to run (this same file: the payload has the same path
+// there) or Parkland, exit 2, the host never asked.
+func TestSetInSandbox(t *testing.T) {
 	info := filepath.Join(t.TempDir(), ".flatpak-info")
 	if err := os.WriteFile(info, []byte("[Application]\nname=x\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	defer func(old string) { flatpakInfo = old }(flatpakInfo)
 	flatpakInfo = info
-	t.Setenv("DBUS_SESSION_BUS_ADDRESS", "unix:path="+filepath.Join(t.TempDir(), "no-bus"))
-	t.Setenv("FLATPAK_ID", "com.example.Me")
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
 	var out, errb bytes.Buffer
-	code := runSet([]string{"com.example.App", "level=full", "forward+=it's"}, &out, &errb)
-	if !strings.HasPrefix(errb.String(), "flatpark-spawn: set: cannot reach the host from com.example.Me: ") {
-		t.Errorf("first line: %s", errb.String())
-	}
-	// The one-off way first, the override second with what it also does.
-	want := "It runs on the host, which needs this app to have --talk-name=org.freedesktop.Flatpak. Give it that for this one run:\n" +
-		"  flatpak run --talk-name=org.freedesktop.Flatpak --command=flatpark-spawn com.example.Me set com.example.App level=full 'forward+=it'\\''s'\n" +
-		"or for good, on the host, and run this again:\n" +
-		"  flatpak override --user --talk-name=org.freedesktop.Flatpak com.example.Me\n" +
-		"(that also switches flatpark-spawn on for com.example.Me from then on, at its level: default: unless it has its own)\n" +
-		"(The FlatPark manager does the same without a terminal.)\n"
-	if !strings.HasSuffix(errb.String(), want) {
-		t.Errorf("got\n%s\nwant the end\n%s", errb.String(), want)
-	}
-	if code != 2 || out.Len() != 0 {
-		t.Errorf("exit %d, stdout %q", code, out.String())
+	code := runSet([]string{"com.example.App", "level=full"}, &out, &errb)
+	want := "flatpark-spawn: set works on the host: run `" + exe + " set ...` there, or use Parkland\n"
+	if code != 2 || out.Len() != 0 || errb.String() != want {
+		t.Errorf("set: exit %d, stdout %q, stderr %q, want %q", code, out.String(), errb.String(), want)
 	}
 	errb.Reset()
-	if code := checkApp("com.example.App", &out, &errb); code != 2 || !strings.Contains(errb.String(), "flatpark-spawn: check: cannot reach the host") {
+	if code := checkApp("com.example.App", &out, &errb); code != 2 ||
+		errb.String() != "flatpark-spawn: check works on the host: run `"+exe+" check ...` there, or use Parkland\n" {
 		t.Errorf("check: %d %s", code, errb.String())
 	}
 	// --help needs no host.
 	out.Reset()
 	if code := runSet([]string{"--help"}, &out, &errb); code != 0 || !strings.Contains(out.String(), "--reset") {
 		t.Errorf("help: %d", code)
-	}
-}
-
-// The host end of an app's set/check: --x-cli SUBCOMMAND ..., as
-// HostCommand runs it.
-func TestHostCLI(t *testing.T) {
-	w := newFakeWorld(t)
-	out, errs, code := w.run(t, "--x-cli", "set", "com.example.App", "shims+=rg")
-	if code != 0 || !strings.Contains(read(t, w.config), "  com.example.App:\n    shims: [rg]\n") {
-		t.Fatalf("%d %s %s", code, out, errs)
-	}
-	if out, _, code := w.run(t, "--x-cli", "check", "com.example.App"); code != 0 || !strings.Contains(out, "shims      rg\n") {
-		t.Errorf("check: %d %s", code, out)
-	}
-	for _, args := range [][]string{{"--x-cli"}, {"--x-cli", "login"}, {"--x-cli", "check"}, {"--x-cli", "check", "nope"}} {
-		if _, errs, code := w.run(t, args...); code != 2 || !strings.Contains(errs, "expected set ... or check APP-ID") {
-			t.Errorf("%v: %d %s", args, code, errs)
-		}
 	}
 }
 
@@ -410,23 +436,23 @@ apps:
     forward: [git, gh]
     shims: [-nvim, fd]
 `)
-	w.write(t, filepath.Join(w.root, "perms", "com.example.Editor"), permsTalk)
+	w.install(t, "com.example.Editor", "[Application]\nname=x\n")
 	out, errs, code := w.run(t, "check", "com.example.Editor")
 	if code != 0 {
 		t.Fatalf("%d\n%s%s", code, out, errs)
 	}
-	want := `config: ~/../config/flatpark-spawn/config.yaml (found)
+	want := `config: ~/../flatpak-user/flatpark-spawn/config.yaml (found)
 
 com.example.Editor
   level      listed (from default:)
   forward    git, gh
   local      python3 (global)
   shims      rg (global), fd, -nvim (drops the global nvim)
-  permission ✓ --talk-name=org.freedesktop.Flatpak
+  switch     off: flatpark-spawn does nothing for this app (flatpark-spawn enable com.example.Editor, or Parkland)
 
-status: ~/../state/flatpark-spawn/status/com.example.Editor.json: none yet (the host side writes it when the app starts)
+status: ~/../flatpak-user/flatpark-spawn/status/com.example.Editor.json: none yet (the host side writes it at the app's first request)
 `
-	// HOME is a sibling of the config directory: no ~ in the paths.
+	// HOME is a sibling of the Flatpak directory: no ~ in the paths.
 	want = strings.ReplaceAll(want, "~/..", w.root)
 	if out != want {
 		t.Fatalf("got:\n%s\nwant:\n%s", out, want)
@@ -437,6 +463,7 @@ status: ~/../state/flatpark-spawn/status/com.example.Editor.json: none yet (the 
 		Shims:   []spawnconf.Lookup{{Name: "rg", Path: "/usr/bin/rg"}}}
 	b, _ := json.Marshal(st)
 	w.write(t, filepath.Join(w.state, "status", "com.example.Editor.json"), string(b))
+	w.write(t, filepath.Join(w.root, "perms", "com.example.Editor"), permsTalk)
 	out, _, code = w.run(t, "check", "com.example.Editor")
 	for _, s := range []string{
 		"  ! written at level fallback: the app follows the file at its next request to the host\n",
@@ -451,20 +478,24 @@ status: ~/../state/flatpark-spawn/status/com.example.Editor.json: none yet (the 
 		t.Errorf("a name missing on the host: exit %d", code)
 	}
 
-	// Off with the permission; an app the file does not name.
+	// An app the file does not name, not installed.
 	out, _, code = w.run(t, "check", "com.example.Other")
 	if code != 0 || !strings.Contains(out, "  (no apps.com.example.Other in the file)\n") ||
-		!strings.Contains(out, "permission ? (flatpak info com.example.Other failed") {
+		!strings.Contains(out, "? flatpak info com.example.Other failed") {
 		t.Errorf("%d\n%s", code, out)
 	}
-	w.write(t, filepath.Join(w.root, "perms", "com.example.Off"), permsTalk)
-	if _, errs, code := w.run(t, "set", "com.example.Off", "level=off"); code != 0 {
+	// On, and the talk-name revoked by an override.
+	if _, errs, code := w.run(t, "enable", "com.example.Editor"); code != 0 {
 		t.Fatal(errs)
 	}
-	w.write(t, filepath.Join(w.root, "perms", "com.example.Off"), permsTalk) // the fake did not take it away
-	out, _, code = w.run(t, "check", "com.example.Off")
-	if code != 1 || !strings.Contains(out, "permission ✗ the level is off, but the app has --talk-name") {
-		t.Errorf("%d\n%s", code, out)
+	out, _, code = w.run(t, "check", "com.example.Editor")
+	if !strings.Contains(out, "  switch     on (payload 0.4.0, talk-name added by the switch)\n") {
+		t.Errorf("on: %d\n%s", code, out)
+	}
+	os.Remove(filepath.Join(w.root, "perms", "com.example.Editor")) // the fake shows no talk-name
+	out, _, code = w.run(t, "check", "com.example.Editor")
+	if code != 1 || !strings.Contains(out, "✗ no --talk-name=org.freedesktop.Flatpak after the overrides") {
+		t.Errorf("revoked: %d\n%s", code, out)
 	}
 	// `check` alone keeps 0.2's behaviour; a non-id is a host command.
 	if out, _, _ := w.run(t, "check"); !strings.Contains(out, "use_login_shell_path") {
@@ -475,9 +506,8 @@ status: ~/../state/flatpark-spawn/status/com.example.Editor.json: none yet (the 
 func TestSetReset(t *testing.T) {
 	w := newFakeWorld(t)
 	w.write(t, w.config, userConfig)
-	w.write(t, filepath.Join(w.root, "perms", "com.example.Editor"), permsTalk)
 
-	// --reset removes apps.<id>; the permission stays, said so.
+	// --reset removes apps.<id>.
 	out, errs, code := w.run(t, "set", "com.example.Editor", "--reset")
 	if code != 0 {
 		t.Fatalf("%d\n%s%s", code, out, errs)
@@ -486,14 +516,10 @@ func TestSetReset(t *testing.T) {
 	if got := read(t, w.config); got != want {
 		t.Fatalf("config:\n%s", got)
 	}
-	for _, s := range []string{"apps.com.example.Editor: removed\n",
-		"permission: left as it is (has --talk-name=org.freedesktop.Flatpak); com.example.Editor now follows default: fallback\n"} {
+	for _, s := range []string{"apps.com.example.Editor: removed\n"} {
 		if !strings.Contains(out, s) {
 			t.Errorf("missing %q in\n%s", s, out)
 		}
-	}
-	if l := w.log(t); strings.Contains(l, "override") {
-		t.Errorf("--reset changed the permission: %s", l)
 	}
 	// Again: nothing to change, nothing said about permissions.
 	if out, _, code := w.run(t, "set", "com.example.Editor", "--reset"); code != 0 || !strings.Contains(out, "nothing to change") ||
@@ -510,14 +536,4 @@ func TestSetReset(t *testing.T) {
 		t.Fatalf("config:\n%s", got)
 	}
 
-	// Reset into default: off while the app has the permission: a warning.
-	w.write(t, w.config, "default: off\napps:\n  com.example.Editor: {level: listed}\n")
-	out, _, _ = w.run(t, "set", "com.example.Editor", "--reset")
-	if !strings.Contains(out, "now follows default: off\n! com.example.Editor is at level off but can still reach the host itself; "+
-		"flatpark-spawn set com.example.Editor level=off removes the permission\n") {
-		t.Errorf("%s", out)
-	}
-	if l := w.log(t); strings.Contains(l, "override") {
-		t.Errorf("--reset changed the permission: %s", l)
-	}
 }

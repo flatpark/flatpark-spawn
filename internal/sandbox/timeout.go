@@ -1,12 +1,16 @@
 package sandbox
 
-import "time"
+import (
+	"time"
+
+	"github.com/flatpark/flatpark-spawn/internal/policyfile"
+)
 
 // AnswerTimeout bounds every request to the host whose answer a caller
 // waits for before anything runs: the preload library's lookup, a policy
 // refresh, a socket, a forward's (or a shim's) wait for the agent's answer
-// or for a direct start. Not the command's run once it started. As long as
-// enable.sh's probe. When it passes, the caller goes on as if the host had
+// or for a direct start. Not the command's run once it started. When it
+// passes, the caller goes on as if the host had
 // not answered (locally); this process ends or execs, which closes its end
 // of the bus connection, and HostCommand ends the host side
 // (hostcmd.FlagWatchBus). A bus that accepts the connection but never
@@ -15,14 +19,9 @@ import "time"
 // same (internal/routetest checks it).
 const AnswerTimeout = 5 * time.Second
 
-// PolicyRefresh: a policy file older than this is refreshed (names.ModePolicy)
-// by the preload library before the next exec it routes, at the levels that
-// route (listed and up); an agent answer that brings the same policy again
-// makes it new (Cache.StorePolicy). So a wider configuration reaches a
-// running app within this long even where its old policy would never ask
-// the host (a name kept local, or not under forward at listed). As
-// preload/route.h's FPS_POLICY_REFRESH (internal/routetest checks it).
-const PolicyRefresh = 30 * time.Second
+// PolicyRefresh is policyfile.Refresh: when the preload library and the
+// command refresh an app's policy file before they decide by it.
+const PolicyRefresh = policyfile.Refresh
 
 // Within runs f and waits at most d for it to return; false when it did
 // not. f goes on in the background: the caller must not read what f

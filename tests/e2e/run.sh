@@ -1,64 +1,73 @@
 #!/bin/sh
-# make e2e: build the payload (Makefile), the extension and two consumer
-# apps (freedesktop 26.08, GNOME 51); serve the payload over a local HTTP
-# server as extra-data; install the apps from a temporary --user remote
-# (the extension must come along on its own); run the matrix and the
-# timings in both; remove everything it added, also when it fails.
+# make e2e: build the payload (Makefile) and a second one of a higher
+# version, two test apps without anything of flatpark-spawn in them
+# (freedesktop 26.08, GNOME 51); install the apps into a Flatpak user
+# directory of the run's own; switch flatpark-spawn on for them with
+# `flatpark-spawn enable` from the unpacked tarball, exactly as a user
+# would; run the matrix, the levels, the timings and the 0.4 checks
+# (switch.sh) in both; remove everything it added, also when it fails.
 #
-# E2E_KEEP=1 leaves everything installed for debugging; `run.sh --clean`
-# removes it.
+# E2E_KEEP=1 leaves everything for debugging; `run.sh --clean` removes it.
 #
-# It is kept apart from anything else on the machine, in particular from a
-# real org.flatpark.Spawn//1 and the apps using it (such as local demo
-# builds, org.flatpark.SpawnDemo.*): everything is built and installed under its
-# own ids (org.flatpark.SpawnE2E*, rewritten from packaging/ and tests/e2e/apps
-# at build time), from its own remote and work directory. A run that would
-# change org.flatpark.Spawn or org.flatpark.SpawnDemo.* fails (checked at the
-# end).
-#
+# Kept apart from the machine's real state:
+#   - the test apps are built under their own ids (org.flatpark.FpsE2E.*)
+#     and installed into FLATPAK_USER_DIR=.build/e2e-run/flatpak-user, so
+#     their overrides are written to .build/e2e-run/flatpak-user/overrides,
+#     never ~/.local/share/flatpak/overrides. The runtimes come from the
+#     real installations, which FLATPAK_CONFIG_DIR lists (read only: the
+#     real user installation as an extra installation, installations.d);
+#   - ROOT is .build/e2e-run/root (FLATPARK_SPAWN_ROOT, which enable also
+#     writes into each app's override, so the host agent uses it too):
+#     the real ROOT (~/.local/share/flatpak/flatpark-spawn) and the 0.3
+#     files (~/.config/flatpark-spawn, ~/.local/state/flatpark-spawn) are
+#     never touched. All of these are compared before and after.
 # Touches the host only in these places, all removed on exit:
-#   --user refs  org.flatpark.SpawnE2E//1, org.flatpark.SpawnE2E.{Fd,Gnome},
-#                org.flatpark.SpawnE2E.BuildParent, and
-#                org.electronjs.Electron2.BaseApp//26.08 if it was missing
-#   remote       flatpark-spawn-e2e-run
 #   files        ~/.local/bin/fps-test-*, ~/.var/app/<test ids>,
 #                ~/.cache/fps-test-mise.* and the links mise makes to it in
 #                ~/.local/state/mise/tracked-configs,
-#                $XDG_RUNTIME_DIR/app/<test ids>, .build/e2e-run (with the
-#                e2e's own config.yaml and state directory: the test apps
-#                carry FLATPARK_SPAWN_CONFIG=.build/e2e-run/config/config.yaml
-#                and FLATPARK_SPAWN_STATE=.build/e2e-run/state, so the agent
-#                never reads ~/.config/flatpark-spawn nor writes below
-#                ~/.local/state; checked at the end; and, for levels.sh's
-#                set from inside the apps, Flatpak user directories of its
-#                own, so no real override is written),
-#                $XDG_RUNTIME_DIR/flatpark-spawn if it did not exist (if it
-#                did, only the entries of the temporary mise project)
+#                $XDG_RUNTIME_DIR/app/<test ids>, .build/e2e-run,
+#                /tmp/fps-e2e-tmpfs-*, $XDG_RUNTIME_DIR/flatpark-spawn if it did
+#                not exist (if it did, only the entries of the temporary
+#                mise project)
+#   --user ref   org.electronjs.Electron2.BaseApp//26.08 in the real user
+#                installation, only if it was missing (needed to build)
 set -eu
 
 ROOT=$(CDPATH='' cd -- "$(dirname -- "$0")/../.." && pwd)
 WORK=$ROOT/.build/e2e-run
 ARCH=$(uname -m)
 REMOTE=flatpark-spawn-e2e-run
-EXT=org.flatpark.SpawnE2E
-APPS="$EXT.Fd $EXT.Gnome"
-PARENT=$EXT.BuildParent
-# Never touched; compared before and after.
-PROTECTED='^org\.flatpark\.(Spawn|SpawnDemo\.[^/]*)/'
-protected_state() {
-    flatpak --user list --all --columns=ref,origin,active 2>/dev/null | grep -E "$PROTECTED" || true
-    flatpak --user remotes --columns=name,url 2>/dev/null | grep -E '^flatpark-spawn-e2e[[:space:]]' || true
-}
-PROTECTED_BEFORE=$(protected_state)
+PREFIX=org.flatpark.FpsE2E
+APPS="$PREFIX.Fd $PREFIX.Gnome"
 BASEAPP=app/org.electronjs.Electron2.BaseApp/$ARCH/26.08
 RUNDIR=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
 HOSTCACHE=$RUNDIR/flatpark-spawn
 HOSTBIN=$HOME/.local/bin
-# Where the agent would write status files without FLATPARK_SPAWN_STATE.
-REAL_STATUS=${XDG_STATE_HOME:-$HOME/.local/state}/flatpark-spawn/status
-real_status() { ls "$REAL_STATUS"/org.flatpark.SpawnE2E* 2>/dev/null || true; }
-REAL_STATUS_BEFORE=$(real_status)
 TARBALL=${TARBALL:-$(ls -t "$ROOT"/.build/dist/flatpark-spawn-*-"$ARCH".tar.gz 2>/dev/null | head -n1)}
+REAL_FLATPAK=/usr/bin/flatpak
+[ -x "$REAL_FLATPAK" ] || REAL_FLATPAK=$(command -v flatpak)
+
+# The run's own Flatpak user directory and configuration, and ROOT.
+FPU=$WORK/flatpak-user
+FPCFG=$WORK/flatpak-config
+SROOT=$WORK/root
+
+# The real state, compared at the end.
+REAL_USER_DIR=${FLATPAK_USER_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/flatpak}
+real_state() {
+    for d in "$REAL_USER_DIR/overrides" "$REAL_USER_DIR/flatpark-spawn" "$HOME/.config/flatpark-spawn" \
+        "${XDG_STATE_HOME:-$HOME/.local/state}/flatpark-spawn"; do
+        if [ -e "$d" ]; then
+            find "$d" -type f -exec sha256sum {} + 2>/dev/null | sort
+            find "$d" | sort
+        else
+            echo "absent $d"
+        fi
+    done
+    "$REAL_FLATPAK" --user list --all --columns=ref 2>/dev/null | grep -E "^${PREFIX}[./]" || true
+    "$REAL_FLATPAK" --user remotes --columns=name 2>/dev/null | grep -x "$REMOTE" || true
+}
+REAL_BEFORE=$(real_state)
 
 HTTP_PID=
 # Nothing is removed on exit until the preconditions have passed: a run that
@@ -72,12 +81,9 @@ CREATED_HOSTCACHE=0
 log() { printf '\n== %s\n' "$*"; }
 die() { echo "e2e: $*" >&2; exit 1; }
 
-uninstall_test_refs() {
-    for a in $APPS $PARENT; do
-        flatpak --user uninstall -y --noninteractive --delete-data "app/$a/$ARCH/master" >/dev/null 2>&1 || true
-    done
-    flatpak --user uninstall -y --noninteractive "runtime/$EXT/$ARCH/1" >/dev/null 2>&1 || true
-}
+# The test side's flatpak: the run's own user directory, the real
+# installations as extra (read-only) ones.
+fp() { FLATPAK_USER_DIR=$FPU FLATPAK_CONFIG_DIR=$FPCFG "$REAL_FLATPAK" "$@"; }
 
 cleanup() {
     rc=$?
@@ -88,19 +94,18 @@ cleanup() {
         exit "$rc"
     fi
     if [ "${E2E_KEEP-}" = 1 ] && [ "${CLEANING-}" != 1 ]; then
-        [ -n "$HTTP_PID" ] && kill "$HTTP_PID" 2>/dev/null
-        echo "e2e: E2E_KEEP=1, left installed; remove with: tests/e2e/run.sh --clean"
+        echo "e2e: E2E_KEEP=1, left as it is; remove with: tests/e2e/run.sh --clean"
+        echo "     the apps: FLATPAK_USER_DIR=$FPU FLATPAK_CONFIG_DIR=$FPCFG flatpak run $PREFIX.Fd"
         exit "$rc"
     fi
     log "cleanup"
-    [ -n "$HTTP_PID" ] && kill "$HTTP_PID" 2>/dev/null
-    uninstall_test_refs
-    flatpak --user remote-delete --force "$REMOTE" >/dev/null 2>&1
+    for a in $APPS; do fp kill "$a" >/dev/null 2>&1; done
     if [ "$INSTALLED_BASEAPP" = 1 ]; then
-        flatpak --user uninstall -y --noninteractive "$BASEAPP" >/dev/null 2>&1
+        "$REAL_FLATPAK" --user uninstall -y --noninteractive "$BASEAPP" >/dev/null 2>&1
     fi
-    pkill -f "$HOSTBIN/fps-test-sleep" 2>/dev/null
+    pkill -x fps-test-sleep 2>/dev/null
     rm -f "$HOSTBIN"/fps-test-*
+    rm -rf /tmp/fps-e2e-tmpfs-*
     # Host login-PATH cache entries for the temporary mise projects (the
     # cache itself may be shared with apps really using flatpark-spawn).
     for f in "$HOSTCACHE"/login-path.d/*; do
@@ -114,25 +119,17 @@ cleanup() {
         done
         rm -rf "$d"
     done
-    for a in $APPS $PARENT; do
+    for a in $APPS; do
         rm -rf "$HOME/.var/app/$a" "$RUNDIR/app/$a"
     done
     [ "$CREATED_HOSTCACHE" = 1 ] && rm -rf "$HOSTCACHE"
     rm -rf "$WORK"
-    left=$(flatpak --user list --all --columns=ref | grep -E "^${EXT}[./]" || true)
-    [ -z "$left" ] || { echo "e2e: left installed: $left" >&2; rc=1; }
-    if flatpak --user remotes --columns=name | grep -qx "$REMOTE"; then
-        echo "e2e: remote $REMOTE left" >&2
-        rc=1
-    fi
-    if [ "$(real_status)" != "$REAL_STATUS_BEFORE" ]; then
-        echo "e2e: status files of the test apps appeared in $REAL_STATUS (FLATPARK_SPAWN_STATE not honoured):" >&2
-        real_status >&2
-        rc=1
-    fi
-    if [ "$(protected_state)" != "$PROTECTED_BEFORE" ]; then
-        echo "e2e: org.flatpark.Spawn / org.flatpark.SpawnDemo.* / remote flatpark-spawn-e2e changed:" >&2
-        printf 'before:\n%s\nafter:\n%s\n' "$PROTECTED_BEFORE" "$(protected_state)" >&2
+    after=$(real_state)
+    if [ "$after" != "$REAL_BEFORE" ]; then
+        echo "e2e: the machine's real state changed (overrides, ROOT, 0.3 files, refs or remotes):" >&2
+        printf '%s\n' "$REAL_BEFORE" >"${TMPDIR:-/tmp}/fps-e2e-real-before.$$"
+        printf '%s\n' "$after" | diff "${TMPDIR:-/tmp}/fps-e2e-real-before.$$" - >&2
+        rm -f "${TMPDIR:-/tmp}/fps-e2e-real-before.$$"
         rc=1
     fi
     [ "$rc" = 0 ] && echo "e2e: clean" || echo "e2e: exit $rc"
@@ -141,18 +138,18 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 130' HUP INT TERM
 
-# --clean: remove what an E2E_KEEP=1 run left (only org.flatpark.SpawnE2E*,
-# remote flatpark-spawn-e2e-run and .build/e2e-run). Whether BaseApp was
+# --clean: remove what an E2E_KEEP=1 run left. Whether BaseApp was
 # installed by the e2e is not remembered across runs; it is left alone.
 if [ "${1-}" = --clean ]; then
     CLEANING=1
     STARTED=1
     CREATED_HOSTCACHE=0 # shared with real users of flatpark-spawn: only our entries go
+    REAL_BEFORE=$(real_state)
     exit 0
 fi
 
 builder() {
-    flatpak run --env=FLATPAK_USER_DIR="$HOME/.local/share/flatpak" \
+    "$REAL_FLATPAK" run --env=FLATPAK_USER_DIR="$HOME/.local/share/flatpak" \
         --command=flatpak-builder org.flatpak.Builder \
         --state-dir="$WORK/state" --disable-rofiles-fuse --force-clean \
         --repo="$WORK/repo" "$@"
@@ -160,103 +157,80 @@ builder() {
 
 # ---- preconditions ----
 [ -n "$TARBALL" ] && [ -r "$TARBALL" ] || die "no payload; run make e2e"
-command -v python3 >/dev/null || die "python3 is needed for the local HTTP server"
-flatpak info --user org.flatpak.Builder >/dev/null 2>&1 ||
-    flatpak info org.flatpak.Builder >/dev/null 2>&1 || die "org.flatpak.Builder is not installed"
+command -v go >/dev/null || die "go is needed (the second payload, the static caller)"
+"$REAL_FLATPAK" info --user org.flatpak.Builder >/dev/null 2>&1 ||
+    "$REAL_FLATPAK" info org.flatpak.Builder >/dev/null 2>&1 || die "org.flatpak.Builder is not installed"
 for r in org.freedesktop.Platform//26.08 org.freedesktop.Sdk//26.08 org.gnome.Platform//51 org.gnome.Sdk//51; do
-    flatpak info "$r" >/dev/null 2>&1 || die "$r is not installed"
+    "$REAL_FLATPAK" info "$r" >/dev/null 2>&1 || die "$r is not installed"
 done
 ls "$HOSTBIN"/fps-test-* >/dev/null 2>&1 && die "$HOSTBIN/fps-test-* exist and are not ours; remove them first"
 ls -d "$HOME"/.cache/fps-test-mise.* >/dev/null 2>&1 && die "$HOME/.cache/fps-test-mise.* exist and are not ours; remove them first"
+ls -d /tmp/fps-e2e-tmpfs-* >/dev/null 2>&1 && die "/tmp/fps-e2e-tmpfs-* exist and are not ours; remove them first"
 
 STARTED=1
 rm -rf "$WORK"
-mkdir -p "$WORK"
-uninstall_test_refs
-flatpak --user remote-delete --force "$REMOTE" >/dev/null 2>&1 || true
+mkdir -p "$WORK" "$FPU" "$FPCFG/installations.d" "$SROOT"
+# The real installations, for the runtimes: the user one as an extra
+# installation (FLATPAK_CONFIG_DIR replaces /etc/flatpak; the system
+# installation stays the default one).
+cat >"$FPCFG/installations.d/e2e-real-user.conf" <<EOF
+[Installation "e2e-real-user"]
+Path=$REAL_USER_DIR
+DisplayName=the real user installation (the e2e only reads it)
+StorageType=harddisk
+EOF
 
-# ---- payload over HTTP ----
+# ---- the payloads ----
+# v1: the tarball, unpacked as a user would. v2: the same sources built
+# as version 999.0.0, for the upgrade.
 log "payload $(basename "$TARBALL")"
-PORT=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
-python3 -m http.server "$PORT" --bind 127.0.0.1 --directory "$(dirname "$TARBALL")" >"$WORK/http.log" 2>&1 &
-HTTP_PID=$!
-SHA=$(sha256sum "$TARBALL" | cut -d' ' -f1)
-SIZE=$(stat -c %s "$TARBALL")
-URL="http://127.0.0.1:$PORT/$(basename "$TARBALL")"
-for _ in 1 2 3 4 5 6 7 8 9 10; do
-    python3 -c "import urllib.request; urllib.request.urlopen('$URL', timeout=1)" 2>/dev/null && break
-    sleep 0.2
-done
+mkdir -p "$WORK/payload-v1"
+tar -xzf "$TARBALL" -C "$WORK/payload-v1"
+V1=$(cat "$WORK/payload-v1/VERSION")
+V2=999.0.0
+make -s -C "$ROOT" BUILD="$WORK/build-v2" VERSION="$V2" payload >"$WORK/build-v2.log" 2>&1 ||
+    { tail -20 "$WORK/build-v2.log"; die "building payload $V2 failed"; }
+mkdir -p "$WORK/payload-v2"
+tar -xzf "$WORK"/build-v2/dist/flatpark-spawn-"$V2"-"$ARCH".tar.gz -C "$WORK/payload-v2"
+echo "v1 $V1, v2 $(cat "$WORK/payload-v2/VERSION")"
+# A statically linked caller (Go), for the automatic shims.
+mkdir -p "$WORK/static"
+(cd "$ROOT" && CGO_ENABLED=0 go build -o "$WORK/static/staticexec" ./tests/e2e/staticexec) ||
+    die "building the static caller failed"
 
-if ! flatpak info --user "$BASEAPP" >/dev/null 2>&1 && ! flatpak info --system "$BASEAPP" >/dev/null 2>&1; then
+if ! "$REAL_FLATPAK" info --user "$BASEAPP" >/dev/null 2>&1 && ! "$REAL_FLATPAK" info --system "$BASEAPP" >/dev/null 2>&1; then
     log "installing $BASEAPP (removed again at the end)"
-    flatpak --user install -y --noninteractive flathub "$BASEAPP" >/dev/null
+    "$REAL_FLATPAK" --user install -y --noninteractive flathub "$BASEAPP" >/dev/null
     INSTALLED_BASEAPP=1
 fi
 
-# ---- the extension, built against its stand-in parent ----
-mkdir -p "$WORK/ext" "$WORK/apps" "$WORK/build-parent-src"
-cp "$ROOT/packaging/apply_extra.sh" "$WORK/ext/"
-# The real manifests, under the e2e's own ids.
-to_e2e() { sed -E 's/org\.flatpark\.Spawn\b/org.flatpark.SpawnE2E/g' "$1" >"$2"; }
-to_e2e "$ROOT/packaging/org.flatpark.Spawn.metainfo.xml" "$WORK/ext/$EXT.metainfo.xml"
-to_e2e "$ROOT/packaging/build-parent/org.flatpark.Spawn.BuildParent.yml" "$WORK/build-parent-src/$PARENT.yml"
+# ---- the test apps ----
+mkdir -p "$WORK/apps"
 for v in Fd Gnome; do
-    sed -E -e 's/org\.flatpark\.SpawnTest\./org.flatpark.SpawnE2E./' \
-        -e 's/^  org\.flatpark\.Spawn:$/  org.flatpark.SpawnE2E:/' \
+    sed -E -e 's/org\.flatpark\.FpsTest\./org.flatpark.FpsE2E./' \
         -e "s|path: \.\./fixtures|path: $ROOT/tests/e2e/fixtures|" \
-        -e "s|^  - --talk-name=org.freedesktop.Flatpak\$|&\\n  - --env=FLATPARK_SPAWN_CONFIG=$WORK/config/config.yaml\\n  - --env=FLATPARK_SPAWN_STATE=$WORK/state|" \
-        "$ROOT/tests/e2e/apps/org.flatpark.SpawnTest.$v.yml" >"$WORK/apps/$EXT.$v.yml"
+        "$ROOT/tests/e2e/apps/org.flatpark.FpsTest.$v.yml" >"$WORK/apps/$PREFIX.$v.yml"
 done
-log "building $PARENT (stand-in, never published)"
-builder "$WORK/build-parent" "$WORK/build-parent-src/$PARENT.yml" >"$WORK/build-parent.log" 2>&1 ||
-    { tail -20 "$WORK/build-parent.log"; die "building $PARENT failed"; }
-flatpak build-update-repo "$WORK/repo" >/dev/null
-flatpak --user remote-add --no-gpg-verify "$REMOTE" "$WORK/repo"
-flatpak --user install -y --noninteractive "$REMOTE" "app/$PARENT/$ARCH/master" >/dev/null
-
-log "building $EXT from packaging/org.flatpark.Spawn.yml with the local payload"
-python3 - "$ROOT/packaging/org.flatpark.Spawn.yml" "$WORK/ext/$EXT.yml" "$URL" "$SHA" "$SIZE" "$ARCH" <<'PY'
-import re, sys
-src, dst, url, sha, size, arch = sys.argv[1:]
-out, skipping = [], False
-for line in open(src):
-    if "# BEGIN MANAGED EXTRA-DATA" in line:
-        out.append(line)
-        out.append(f"      - type: extra-data\n        filename: flatpark-spawn.tar.gz\n"
-                   f"        only-arches:\n          - {arch}\n        url: {url}\n"
-                   f"        sha256: {sha}\n        size: {size}\n")
-        skipping = True
-    elif "# END MANAGED EXTRA-DATA" in line:
-        skipping = False
-        out.append(line)
-    elif not skipping:
-        out.append(line)
-open(dst, "w").writelines(re.sub(r"org\.flatpark\.Spawn\b", "org.flatpark.SpawnE2E", l) for l in out)
-PY
-builder "$WORK/build-ext" "$WORK/ext/$EXT.yml" >"$WORK/build-ext.log" 2>&1 ||
-    { tail -20 "$WORK/build-ext.log"; die "building $EXT failed"; }
-flatpak --user uninstall -y --noninteractive "app/$PARENT/$ARCH/master" >/dev/null
-echo "metadata:"
-sed 's/^/  /' "$WORK/build-ext/metadata"
-
-# ---- the consumer apps ----
 for a in $APPS; do
     log "building $a"
     builder "$WORK/build-$a" "$WORK/apps/$a.yml" >"$WORK/build-$a.log" 2>&1 ||
         { tail -20 "$WORK/build-$a.log"; die "building $a failed"; }
 done
-flatpak build-update-repo "$WORK/repo" >/dev/null
+"$REAL_FLATPAK" build-update-repo "$WORK/repo" >/dev/null
 
-log "installing the apps; $EXT must come along"
+log "installing the apps into $FPU"
+fp --user remote-add --no-gpg-verify "$REMOTE" "$WORK/repo"
 # shellcheck disable=SC2046
-flatpak --user install -y --noninteractive "$REMOTE" $(for a in $APPS; do echo "app/$a/$ARCH/master"; done) >"$WORK/install.log" 2>&1 ||
-    { cat "$WORK/install.log"; die "install failed"; }
-flatpak --user info "runtime/$EXT/$ARCH/1" >/dev/null 2>&1 || { cat "$WORK/install.log"; die "$EXT was not installed with the apps"; }
-echo "ok   - $EXT//1 installed with the apps, from $(flatpak --user info "runtime/$EXT/$ARCH/1" | sed -n 's/^ *Origin: //p')"
-grep -q "GET /$(basename "$TARBALL")" "$WORK/http.log" && echo "ok   - payload fetched as extra-data from the local server"
+fp --user install -y --noninteractive --no-related "$REMOTE" $(for a in $APPS; do echo "app/$a/$ARCH/master"; done) \
+    >"$WORK/install.log" 2>&1 || { cat "$WORK/install.log"; die "install failed"; }
+for a in $APPS; do
+    if grep -q 'flatpark-spawn\|FLATPARK_SPAWN\|LD_PRELOAD\|org.freedesktop.Flatpak' "$FPU/app/$a/current/active/metadata"; then
+        die "$a's metadata mentions flatpark-spawn or the talk-name"
+    fi
+done
+echo "ok   - the apps' metadata has nothing of flatpark-spawn, no talk-name"
 
-# ---- host commands used by the matrix ----
+# ---- host commands used by the checks ----
 mkdir -p "$HOSTBIN"
 printf '#!/bin/sh\necho host-only-ok\n' >"$HOSTBIN/fps-test-hostonly"
 printf '#!/bin/sh\necho ran\nexit 127\n' >"$HOSTBIN/fps-test-exit127"
@@ -286,45 +260,69 @@ chmod 755 "$HOSTBIN"/fps-test-*
 "${SHELL:-/bin/sh}" -lic 'command -v fps-test-hostonly' </dev/null >/dev/null 2>&1 ||
     die "$HOSTBIN is not in the login shell's PATH; the matrix needs it there"
 
-# The configuration the agent reads, and a host directory only
-# include_path names. The matrix and the timings run at level full, 0.2's
-# behaviour (0.3's default is fallback): the base configuration says so,
-# and every check that writes its own file starts from it (levels.sh
-# sets every level itself).
-mkdir -p "$WORK/config" "$WORK/include-bin" "$WORK/state"
+# The configuration the agent reads: ROOT/config.yaml, ROOT being the
+# run's own. The matrix and the timings run at level full, the level a
+# user picks for "as if installed on the host" (0.3's default is
+# fallback); levels.sh sets every level itself. A host directory only
+# include_path names.
+mkdir -p "$WORK/include-bin" "$WORK/sig"
+CFG=$SROOT/config.yaml
 BASECFG='default: full'
-printf '%s\n' "$BASECFG" >"$WORK/config/config.yaml"
+printf '%s\n' "$BASECFG" >"$CFG"
 printf '#!/bin/sh\necho "incl-ok PATH=$PATH"\n' >"$WORK/include-bin/fps-test-incl"
 chmod 755 "$WORK/include-bin/fps-test-incl"
 
+# The command line on the host: the unpacked tarball's flatpark-spawn,
+# with the run's Flatpak directory and ROOT.
+ctl() { # PAYLOAD-DIR ARGS...
+    p=$1
+    shift
+    FLATPAK_USER_DIR=$FPU FLATPAK_CONFIG_DIR=$FPCFG FLATPARK_SPAWN_ROOT=$SROOT \
+        FLATPARK_SPAWN_FLATPAK=$REAL_FLATPAK "$p/bin/flatpark-spawn" "$@"
+}
+CTL1="$WORK/payload-v1"
+
+# The user's own override entries, which must survive enable and disable.
+for a in $APPS; do
+    fp override --user --env=FPS_E2E_USER=kept --filesystem=xdg-music:ro "$a"
+    cp "$FPU/overrides/$a" "$WORK/override-before-$a"
+done
+
+log "flatpark-spawn enable (from the unpacked tarball, $V1)"
+for a in $APPS; do
+    ctl "$CTL1" enable "$a" >"$WORK/enable-$a.log" 2>&1 || { cat "$WORK/enable-$a.log"; die "enable $a failed"; }
+    sed 's/^/  /' "$WORK/enable-$a.log"
+done
+SPAWN=$SROOT/$V1/bin/flatpark-spawn
+
+# Everything the scripts need, in their environment. FLATPAK_USER_DIR and
+# FLATPAK_CONFIG_DIR: their plain `flatpak run` is the test side's.
+export WORK CFG BASECFG SROOT RUNDIR SPAWN V1 V2 REAL_FLATPAK FPU FPCFG
+export INC=$WORK/include-bin STATIC=$WORK/static/staticexec
+export CTL="$CTL1/bin/flatpark-spawn" CTL2="$WORK/payload-v2/bin/flatpark-spawn"
+export FLATPAK_USER_DIR=$FPU FLATPAK_CONFIG_DIR=$FPCFG FLATPARK_SPAWN_FLATPAK=$REAL_FLATPAK FLATPARK_SPAWN_ROOT=$SROOT
+
 failed=0
-for a in $APPS; do
-    log "matrix: $a"
-    # shellcheck disable=SC2097,SC2098 # $WORK is the same value inside and out
-    WORK=$WORK CFG=$WORK/config/config.yaml BASECFG=$BASECFG INC=$WORK/include-bin sh "$ROOT/tests/e2e/matrix.sh" "$a" || failed=1
-done
-for a in $APPS; do
-    log "levels: $a"
-    # shellcheck disable=SC2097,SC2098
-    WORK=$WORK CFG=$WORK/config/config.yaml BASECFG=$BASECFG STATE=$WORK/state RUNDIR=$RUNDIR \
-        sh "$ROOT/tests/e2e/levels.sh" "$a" || failed=1
-done
+summary=
+group() { # name script app
+    out=$WORK/$1-$3.out
+    log "$1: $3"
+    if sh "$ROOT/tests/e2e/$2" "$3" | tee "$out"; then :; else failed=1; fi
+    line=$(grep '^-- .*: [0-9]* ok, [0-9]* failed, [0-9]* skipped$' "$out" | tail -n1)
+    summary="$summary
+$line"
+    case $line in *", 0 failed,"*) ;; *) failed=1 ;; esac
+}
+for a in $APPS; do group matrix matrix.sh "$a"; done
+for a in $APPS; do group levels levels.sh "$a"; done
 for a in $APPS; do
     log "timings: $a (medians)"
-    WORK=$WORK sh "$ROOT/tests/e2e/perf.sh" "$a" || failed=1
+    sh "$ROOT/tests/e2e/perf.sh" "$a" || failed=1
 done
+# Last: it upgrades to v2 and switches the apps off.
+for a in $APPS; do group switch switch.sh "$a"; done
 
-log "extension not installed"
-flatpak --user uninstall -y --noninteractive "runtime/$EXT/$ARCH/1" >/dev/null
-for a in $APPS; do
-    out=$(flatpak run "$a" sh -c 'echo "${LD_PRELOAD-none} ${FLATPARK_SPAWN_ENABLE-none}"' 2>"$WORK/err")
-    if [ "$out" = "none none" ] && [ ! -s "$WORK/err" ]; then
-        echo "ok   - $a: launcher starts without the extension, nothing set, no output"
-    else
-        echo "FAIL - $a: without the extension: '$out' $(cat "$WORK/err")"
-        failed=1
-    fi
-done
-
+log "summary"
+printf '%s\n' "$summary" | sed '/^$/d'
 [ "$failed" = 0 ] || die "some checks failed"
 log "all checks passed"

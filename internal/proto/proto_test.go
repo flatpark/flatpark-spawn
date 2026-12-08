@@ -14,14 +14,14 @@ func TestRoundTrip(t *testing.T) {
 		{Kind: None, Gen: "abc"},
 		{Kind: NoCwd, Path: "/app/x"},
 		{Kind: Fail, Msg: "multi\nline"},
-		{Kind: Denied, Gen: "g", Policy: "gen 1\nlevel listed\nforward git\n", Msg: "level listed"},
+		{Kind: Denied, Gen: "g", Msg: "level listed"},
 	} {
 		got, err := Decode(r.Encode())
 		if err != nil || got != r {
 			t.Fatalf("%+v -> %+v %v", r, got, err)
 		}
 	}
-	for _, b := range []string{"", "found", "found\n\n\n\n\n\n", "bogus\n\n\n\n\n\n\n"} {
+	for _, b := range []string{"", "found", "found\n\n\n\n\n", "bogus\n\n\n\n\n\n"} {
 		if _, err := Decode([]byte(b)); err == nil {
 			t.Errorf("%q must not decode", b)
 		}
@@ -103,7 +103,7 @@ func TestFitDropsTheFingerprintFirst(t *testing.T) {
 func TestPolicy(t *testing.T) {
 	p := Policy{Level: "listed", Forward: []string{"git", "/usr/bin/nvim"}, Local: []string{"sed"}}.WithGen("fp1")
 	text := p.Text()
-	if !strings.HasPrefix(text, "gen "+p.Gen+"\nlevel listed\nforward git\nforward /usr/bin/nvim\nlocal sed\n") {
+	if !strings.HasPrefix(text, "format 1\ngen "+p.Gen+"\nlevel listed\nforward git\nforward /usr/bin/nvim\nlocal sed\n") {
 		t.Fatalf("%q", text)
 	}
 	if got := ParsePolicy(text + "future x\n\nlevel full\n"); got.Gen != p.Gen || got.Level != "listed" ||
@@ -118,5 +118,12 @@ func TestPolicy(t *testing.T) {
 	}
 	if ParsePolicy("").Level != "" {
 		t.Fatal("no level")
+	}
+	// The format: none is 1; another is not known.
+	for text, known := range map[string]bool{"gen 1\nlevel full\n": true, "format 1\nlevel full\n": true,
+		"format 2\nlevel full\n": false, "format x\nformat 1\n": false} {
+		if got := ParsePolicy(text).KnownFormat(); got != known {
+			t.Errorf("%q: known %v", text, got)
+		}
 	}
 }

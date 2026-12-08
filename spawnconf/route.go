@@ -11,24 +11,24 @@ import (
 
 // The rules below are preload/route.c's, in Go: internal/routetest drives
 // both with one table (TestRouteTable) and compares the private-path rule
-// on random strings (TestPrivateRuleMatchesC). See DESIGN.md, 判定表,
-// 沙箱私有路径 and 级别.
+// on random strings (TestPrivateRuleMatchesC). See README, Routing
+// and What runs where.
 
 // privatePrefixes: an exec whose arguments or working directory name one
 // of these stays in the sandbox when the sandbox has the command
 // (route.c's private_prefixes).
 var privatePrefixes = []string{
 	"/app", "/usr", "/bin", "/sbin", "/lib", "/lib64", "/lib32",
-	"/tmp", "/var/tmp", "/run/flatpak", "/run/host", "/.flatpak-info",
-	"/dev/fd", "/proc/self/fd",
+	"/tmp", "/var/tmp", "/run/flatpak", "/run/host", "/var/run/flatpak",
+	"/var/run/host", "/.flatpak-info", "/dev/fd", "/proc/self/fd",
 }
 
 // sandboxOnlyPrefixes: an explicit absolute exec target missing in the
 // sandbox stays there (native ENOENT) only below these (route.c's
 // sandbox_only_prefixes). A subset of privatePrefixes.
 var sandboxOnlyPrefixes = []string{
-	"/app", "/tmp", "/var/tmp", "/run/flatpak", "/run/host", "/.flatpak-info",
-	"/dev/fd", "/proc/self/fd",
+	"/app", "/tmp", "/var/tmp", "/run/flatpak", "/run/host", "/var/run/flatpak",
+	"/var/run/host", "/.flatpak-info", "/dev/fd", "/proc/self/fd",
 }
 
 const (
@@ -119,7 +119,7 @@ const (
 	ReasonOff         Reason = "level off: nothing runs on the host"
 	ReasonRelative    Reason = "a relative path: it depends on the sandbox's directory"
 	ReasonBadName     Reason = "not a command name"
-	ReasonLocal       Reason = "listed under local (or FLATPARK_SPAWN_LOCAL)"
+	ReasonLocal       Reason = "listed under local"
 	ReasonExplicit    Reason = "level explicit: only shims and explicit calls run on the host"
 	ReasonNotListed   Reason = "level listed: not under forward"
 	ReasonSandboxHas  Reason = "level fallback: the sandbox has it"
@@ -129,6 +129,7 @@ const (
 	ReasonExists      Reason = "the file exists in the sandbox"
 	ReasonSandboxOnly Reason = "missing, below a sandbox-only location"
 	ReasonMissing     Reason = "missing in the sandbox: the host's file"
+	ReasonCommand     Reason = "flatpark-spawn's own link (its command line, host-spawn's): run as it is"
 )
 
 // Decision is Route's answer.
@@ -151,8 +152,8 @@ type Facts struct {
 	// PathSearch: the caller searches PATH itself (execvp, posix_spawnp).
 	PathSearch bool
 	// Path is the sandbox's PATH, ShimDir the app's shim directory
-	// (FLATPARK_SPAWN_SHIMS), EnvLocal FLATPARK_SPAWN_LOCAL.
-	Path, ShimDir, EnvLocal string
+	// (FLATPARK_SPAWN_SHIMS).
+	Path, ShimDir string
 	// TmpShared: the app was granted the host's /tmp.
 	TmpShared bool
 	// SandboxHas: the sandbox has an executable of this name in Path (the
@@ -207,6 +208,16 @@ func sameDir(dir, shim string) bool {
 	return trim(dir) == trim(shim)
 }
 
+// IsCommandName: a link of this name in the shim directory is
+// flatpark-spawn itself, its command line or host-spawn's (any name
+// starting with host-spawn), not a shim (route.h's FPS_CMD_NAME,
+// FPS_CMD_COMPAT); nor is such a bare name routed: the host's copy is
+// another program. deploy.Sync puts flatpark-spawn and host-spawn in every
+// app's shim directory.
+func IsCommandName(name string) bool {
+	return name == projectName || strings.HasPrefix(name, compatName)
+}
+
 // InShimDir: path is <shim>/<valid name> (fps_in_shim_dir).
 func InShimDir(path, shim string) (string, bool) {
 	if !strings.HasPrefix(path, "/") {
@@ -234,18 +245,6 @@ func (f Facts) pathCandidate(file string, argv []string) bool {
 	}
 	for _, d := range strings.Split(f.Path, ":") {
 		if d == file[:i] {
-			return true
-		}
-	}
-	return false
-}
-
-func listHas(list, name string) bool {
-	if name == "" {
-		return false
-	}
-	for _, n := range strings.Split(list, ":") {
-		if n == name {
 			return true
 		}
 	}
@@ -294,13 +293,16 @@ func Route(eff Effective, argv []string, cwd string, f Facts) Decision {
 }
 
 func local(eff Effective, f Facts, name string) bool {
-	return eff.KeepsLocal(name) || listHas(f.EnvLocal, name)
+	return eff.KeepsLocal(name)
 }
 
 // routeName: a bare name (route_name).
 func routeName(eff Effective, name string, argv []string, cwd string, f Facts) Decision {
 	if !ValidName(name) {
 		return Decision{Reason: ReasonBadName}
+	}
+	if IsCommandName(name) {
+		return Decision{Reason: ReasonCommand}
 	}
 	if local(eff, f, name) {
 		return Decision{Reason: ReasonLocal}
@@ -323,6 +325,9 @@ func routeName(eff Effective, name string, argv []string, cwd string, f Facts) D
 // routeShim: a file in the shim directory, at any level but Off: the
 // shims are the user's own list, routed as at Full.
 func routeShim(eff Effective, name string, argv []string, cwd string, f Facts) Decision {
+	if IsCommandName(name) {
+		return Decision{Reason: ReasonCommand}
+	}
 	if local(eff, f, name) {
 		return Decision{Reason: ReasonLocal}
 	}

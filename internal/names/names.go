@@ -9,25 +9,22 @@ const (
 	Module        = "github.com/flatpark/flatpark-spawn"
 	EnvPrefix     = "FLATPARK_SPAWN"
 	Lib           = "libflatpark-spawn.so"
-	ExtID         = "org.flatpark.Spawn"
-	ExtBranch     = "1"
-	Mount         = "/app/lib/flatpark-spawn"
 	CompatName    = "host-spawn"
+	AppsDir       = "apps"
 	CacheCwd      = "d"
 	CacheHost     = "host"
 	CacheNone     = "none"
 	CachePolicy   = "policy"
 	ShimDir       = "shims"
+	AutoDir       = "auto"
 	HostPathCache = "login-path.d"
 
-	ModeProbe  = "--x-probe"
 	ModeExec   = "--x-exec"
 	ModeLookup = "--x-lookup"
 	ModePolicy = "--x-policy"
 	ModeShell  = "--x-shell"
 	ModeSocket = "--x-socket"
 	ModeAgent  = "--x-agent"
-	ModeCLI    = "--x-cli"
 )
 
 // Version is set at build time with -ldflags -X.

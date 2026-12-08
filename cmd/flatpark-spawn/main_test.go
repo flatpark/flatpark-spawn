@@ -12,11 +12,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/flatpark/flatpark-spawn/internal/names"
 	"github.com/flatpark/flatpark-spawn/internal/sandbox"
 )
 
 // The tests run this test binary as the command: through links in a shim
-// directory, as enable.sh makes them. The session bus is a socket of the
+// directory, as deploy.Sync makes them. The session bus is a socket of the
 // test's that counts connections and refuses them, so the host is never
 // reached; a count of 0 means the shim did not even try.
 func TestMain(m *testing.M) {
@@ -46,7 +47,10 @@ func newShimWorld(t *testing.T) shimWorld {
 			t.Fatal(err)
 		}
 	}
+	// flatpark-spawn and host-spawn in the shim directory: the command's
+	// own links, as deploy.Sync makes them.
 	for _, l := range []string{filepath.Join(w.shims, "fps-both"), filepath.Join(w.shims, "fps-shimonly"),
+		filepath.Join(w.shims, "flatpark-spawn"), filepath.Join(w.shims, "host-spawn"),
 		filepath.Join(w.other, "fps-compat"), filepath.Join(root, "flatpark-spawn")} {
 		if err := os.Symlink(self, l); err != nil {
 			t.Fatal(err)
@@ -76,7 +80,7 @@ func newShimWorld(t *testing.T) shimWorld {
 		"FPS_RUN_MAIN=1", "HOME=" + root, "LC_ALL=C", "XDG_RUNTIME_DIR=" + filepath.Join(root, "run"),
 		"PATH=" + w.shims + ":" + w.sbin + ":/usr/bin:/bin", "FLATPARK_SPAWN_SHIMS=" + w.shims,
 		"DBUS_SESSION_BUS_ADDRESS=unix:path=" + sock,
-		"FLATPARK_SPAWN_CONFIG=" + filepath.Join(root, "config.yaml"),
+		"FLATPARK_SPAWN_ROOT=" + root,
 	}
 	return w
 }
@@ -125,9 +129,7 @@ func TestShimMode(t *testing.T) {
 			"fps-both", []string{"a"}, localOut("a"), "", 0, true, ""},
 		{"by its full path (a program that found it on disk)", nil,
 			"", []string{"b"}, localOut("b"), "", 0, true, "fps-both"},
-		{"FLATPARK_SPAWN_LOCAL: local, the host not asked", []string{"FLATPARK_SPAWN_LOCAL=x:fps-both"},
-			"fps-both", nil, localOut(""), "", 0, false, ""},
-		{"FLATPARK_SPAWN_LOCAL without a local copy: not found, the host not asked", []string{"FLATPARK_SPAWN_LOCAL=fps-shimonly"},
+		{"policy's local without a local copy: not found, the host not asked", w.policy(t, "full", "local fps-shimonly\n"),
 			"fps-shimonly", nil, "", "fps-shimonly: command not found\n", 127, false, ""},
 		{"private argument, the sandbox has it: local", nil,
 			"fps-both", []string{"/app/share/x"}, localOut("/app/share/x"), "", 0, false, ""},
@@ -135,8 +137,10 @@ func TestShimMode(t *testing.T) {
 			"fps-shimonly", []string{"/app/share/x"}, "", "fps-shimonly: command not found\n", 127, true, ""},
 		{"nowhere: 127", nil,
 			"fps-shimonly", nil, "", "fps-shimonly: command not found\n", 127, true, ""},
-		{"its own local fallback calling it again: stops", []string{"FLATPARK_SPAWN_SHIM_DEPTH=1"},
-			"fps-both", nil, "", "flatpark-spawn: shim fps-both: run again from its own local fallback", 126, false, ""},
+		{"below a local fallback, PATH put back by hand: local at once", []string{"FLATPARK_SPAWN_SHIM_DEPTH=1"},
+			"fps-both", []string{"d"}, strings.Replace(localOut("d"), "DEPTH=1", "DEPTH=2", 1), "", 0, false, ""},
+		{"run again and again below its own local fallback: stops", []string{"FLATPARK_SPAWN_SHIM_DEPTH=8"},
+			"fps-both", nil, "", "flatpark-spawn: shim fps-both: run 8 times below its own local fallback", 126, false, ""},
 		{"policy at level explicit: shims still go to the host", w.policy(t, "explicit", ""),
 			"fps-both", []string{"c"}, localOut("c"), "", 0, true, ""},
 		{"policy at level off: local, the host not asked", w.policy(t, "off", ""),
@@ -169,6 +173,85 @@ func TestShimMode(t *testing.T) {
 	_, errs, code := w.run(t, nil, filepath.Join(w.other, "fps-compat"))
 	if code != 127 || !strings.Contains(errs, "flatpark-spawn: cannot run on the host") {
 		t.Errorf("host-spawn shim: exit %d %q", code, errs)
+	}
+}
+
+// TestCommandLinksInShimDir: run through the links flatpark-spawn and
+// host-spawn in the shim directory, by name or by path, the command is its
+// command line and host-spawn's, never a shim of that name forwarded.
+func TestCommandLinksInShimDir(t *testing.T) {
+	w := newShimWorld(t)
+	for _, name := range []string{"flatpark-spawn", filepath.Join(w.shims, "flatpark-spawn")} {
+		out, errs, code := w.run(t, nil, name, "--version")
+		if out != names.Version+"\n" || code != 0 || errs != "" || w.bus.Load() != 0 {
+			t.Errorf("%s --version: exit %d %q %q, bus %d", name, code, out, errs, w.bus.Load())
+		}
+	}
+	for _, name := range []string{"host-spawn", filepath.Join(w.shims, "host-spawn")} {
+		out, errs, code := w.run(t, nil, name, "-version")
+		if out != names.Version+"\n" || code != 0 {
+			t.Errorf("%s -version: exit %d %q %q", name, code, out, errs)
+		}
+		// A command: host-spawn's command line asks the host (here it
+		// refuses); a shim would have fallen back to "host-spawn: command
+		// not found".
+		_, errs, code = w.run(t, nil, name, "true")
+		if code != 127 || !strings.Contains(errs, "flatpark-spawn: cannot run on the host") || strings.Contains(errs, "command not found") {
+			t.Errorf("%s true: exit %d %q", name, code, errs)
+		}
+	}
+	// check, through the link by name: the subcommand, not a host command.
+	if out, _, _ := w.run(t, nil, "flatpark-spawn", "check"); !strings.Contains(out, "use_login_shell_path") {
+		t.Errorf("flatpark-spawn check through the link:\n%s", out)
+	}
+}
+
+// TestAutoShimMode: an automatic shim (<cache>/auto-<version>/NAME) follows
+// the level as a routed exec would: at fallback the sandbox's own copy
+// first, below fallback only forward at listed, at full the host first.
+func TestAutoShimMode(t *testing.T) {
+	w := newShimWorld(t)
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	localOut := "local: fps-both  PATH=" + w.sbin + ":/usr/bin:/bin DEPTH=1\n"
+	notFound := func(n string) string { return n + ": command not found\n" }
+	for _, tc := range []struct {
+		level, extra, name string
+		out, errHas        string
+		code               int
+		asked              bool
+	}{
+		{"fallback", "", "fps-both", localOut, "", 0, false},
+		{"fallback", "", "fps-autoonly", "", notFound("fps-autoonly"), 127, true},
+		{"full", "", "fps-both", localOut, "", 0, true},
+		{"full", "local fps-both\n", "fps-both", localOut, "", 0, false},
+		{"listed", "", "fps-autoonly", "", notFound("fps-autoonly"), 127, false},
+		{"listed", "forward fps-autoonly\n", "fps-autoonly", "", notFound("fps-autoonly"), 127, true},
+		{"explicit", "", "fps-both", localOut, "", 0, false},
+	} {
+		env := w.policy(t, tc.level, tc.extra)
+		cache := strings.TrimPrefix(env[0], "FLATPARK_SPAWN_CACHE=")
+		auto := filepath.Join(cache, names.AutoDir+"-"+names.Version)
+		if err := os.Mkdir(auto, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		for _, n := range []string{"fps-both", "fps-autoonly"} {
+			if err := os.Symlink(self, filepath.Join(auto, n)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		env = append(env, "PATH="+w.shims+":"+w.sbin+":/usr/bin:/bin:"+auto)
+		before := w.bus.Load()
+		out, errs, code := w.run(t, env, filepath.Join(auto, tc.name))
+		if out != tc.out || code != tc.code || !strings.Contains(errs, tc.errHas) {
+			t.Errorf("%s %s %q: got exit %d\nstdout %q\nstderr %q\nwant exit %d, %q, stderr with %q",
+				tc.level, tc.name, tc.extra, code, out, errs, tc.code, tc.out, tc.errHas)
+		}
+		if asked := w.bus.Load() > before; asked != tc.asked {
+			t.Errorf("%s %s %q: asked the host: %v, want %v", tc.level, tc.name, tc.extra, asked, tc.asked)
+		}
 	}
 }
 
@@ -232,29 +315,6 @@ func (w shimWorld) aged(t *testing.T, env []string) []string {
 	return env
 }
 
-// TestProbeWithoutTheHost: enable.sh's --x-probe when HostCommand cannot
-// be used (here: the session bus refuses, as for an app without the
-// permission) exits 1 without a word, writes no policy and leaves the
-// shims as they were.
-func TestProbeWithoutTheHost(t *testing.T) {
-	w := newShimWorld(t)
-	self := filepath.Join(w.root, "flatpark-spawn")
-	cache := filepath.Dir(w.shims) // <cache>/shims
-	out, errs, code := w.run(t, nil, self, "--x-probe", cache)
-	if code != 1 || out != "" || errs != "" {
-		t.Errorf("exit %d, stdout %q, stderr %q", code, out, errs)
-	}
-	if entries, err := os.ReadDir(w.shims); err != nil || len(entries) != 2 {
-		t.Errorf("old set: %v %v", entries, err)
-	}
-	if _, err := os.Stat(filepath.Join(cache, "policy")); err == nil {
-		t.Error("a policy file was written")
-	}
-	if _, _, code := w.run(t, nil, self, "--x-probe"); code != 1 {
-		t.Errorf("without a cache directory: exit %d", code)
-	}
-}
-
 // TestShellFallbackByLevel: bash's command_not_found_handle asks the host
 // only where the app's level lets a name the sandbox lacks go there.
 func TestShellFallbackByLevel(t *testing.T) {
@@ -274,7 +334,6 @@ func TestShellFallbackByLevel(t *testing.T) {
 		{"fallback", w.policy(t, "fallback", ""), true},
 		{"full", w.policy(t, "full", ""), true},
 		{"full, local", w.policy(t, "full", "local fps-x\n"), false},
-		{"full, FLATPARK_SPAWN_LOCAL", append(w.policy(t, "full", ""), "FLATPARK_SPAWN_LOCAL=fps-x"), false},
 		{"a level this version does not know: explicit", w.policy(t, "everything", ""), false},
 	} {
 		before := w.bus.Load()

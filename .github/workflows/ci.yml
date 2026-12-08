@@ -13,7 +13,8 @@ jobs:
       - uses: actions/setup-go@v6
         with:
           go-version-file: go.mod
-      # check-gen: internal/names/names.go must match names.mk.
+      # check-gen: internal/names/names.go and spawnconf/names.go must
+      # match names.mk.
       # lint: go vet, gofmt, the .so's glibc cap (readelf), sh -n.
       - run: make check-gen lint test GO=go GOFMT=gofmt
       - run: go test -race ./...
@@ -45,4 +46,4 @@ jobs:
 
   # Not here: make e2e. It needs a Flatpak session helper on a session bus,
   # the freedesktop 26.08 and GNOME 51 runtimes and SDKs (several GB) and
-  # flatpak-builder; it runs on a maintainer's machine.
+  # org.flatpak.Builder; it runs on a maintainer's machine.

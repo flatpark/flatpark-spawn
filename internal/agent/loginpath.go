@@ -1,6 +1,6 @@
-// Package agent is the host side. The sandbox sends the flatpark-spawn
-// binary itself through HostCommand (/proc/self/fd/4) and it runs here as
-// the agent: it finds the command in the user's login-shell PATH, execs it,
+// Package agent is the host side. The sandbox runs the flatpark-spawn
+// binary through HostCommand by its path (the payload's path is the same on
+// the host) and it runs here as the agent: it finds the command in the user's login-shell PATH, execs it,
 // or reports that the host has no such command.
 package agent
 

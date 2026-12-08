@@ -1,13 +1,10 @@
 package main
 
 // `flatpark-spawn set` and `flatpark-spawn check APP-ID`: the host's
-// config.yaml from the command line (DESIGN.md, 级别 / CLI). Both act on
-// the host; run inside an app (flatpak run --command=flatpark-spawn APP
-// ...), they run there through HostCommand (viaHost), for any app id.
+// config.yaml from the command line (README, Changing levels). Both work on
+// the host only; inside an app they say so (hostOnly).
 
 import (
-	"bufio"
-	"bytes"
 	"errors"
 	"fmt"
 	"io"
@@ -15,19 +12,16 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"sort"
 	"strings"
 
-	"golang.org/x/sys/unix"
-
-	"github.com/flatpark/flatpark-spawn/internal/agent"
+	"github.com/flatpark/flatpark-spawn/deploy"
 	"github.com/flatpark/flatpark-spawn/internal/names"
 	"github.com/flatpark/flatpark-spawn/internal/sandbox"
 	"github.com/flatpark/flatpark-spawn/spawnconf"
 )
 
 // talkName is the permission flatpark-spawn needs.
-const talkName = "org.freedesktop.Flatpak"
+const talkName = deploy.TalkName
 
 // flatpakInfo tells a sandbox (tests point it elsewhere).
 var flatpakInfo = "/.flatpak-info"
@@ -40,11 +34,9 @@ func sandboxed() bool {
 var setUsage = strings.ReplaceAll(`Usage: NAME set APP-ID KEY=VALUE... | --reset
        NAME set --default KEY=VALUE...
 
-Change the host's config.yaml for one app, or for every app (--default),
-keeping the file's comments and layout. On the host, or in any app with
-the extension, where it runs on the host for you (the app needs
---talk-name=org.freedesktop.Flatpak; without it, set says what to do):
-  flatpak run --command=NAME com.visualstudio.code set ...
+Change the host's config.yaml (ROOT/config.yaml) for one app, or for
+every app (--default), keeping the file's comments and layout. On the
+host (Parkland does the same in its window).
 
   level=LEVEL     off, explicit, listed, fallback or full
   level=default   (an app) no level of its own: follow default: again
@@ -59,12 +51,12 @@ the extension, where it runs on the host for you (the app needs
 For an app, local and shims add to the global lists: removing a name it
 inherits writes -NAME in its own list, adding it back removes the -NAME.
 
-Setting an app's level sets its permission too: level off removes
---talk-name=org.freedesktop.Flatpak, any other level grants it, with
-"flatpak override --user". --reset, and level=default when nothing is
-left of the app's entry, keep the permission as it is. --default changes
-no permission; it lists the apps whose permission no longer matches their
-level.
+set changes no permission. For an app NAME is switched on for (NAME
+enable APP-ID, or Parkland) it brings the app's policy and shims up to
+date, and its override where the level moves to or from full (which
+gives the app home and /tmp); --default does that for every app that
+is on. The level applies to a running app at its next request to the
+host, a wider one within about 30 s.
 
 Examples:
   NAME set com.visualstudio.code level=listed forward+=git forward+=gh
@@ -74,77 +66,15 @@ Examples:
   NAME set --default level=explicit
 `, "NAME", names.Name)
 
-// forwardedEnv: the variables of ours the host side gets, when they are
-// absolute paths: the configuration file and state directory to use
-// instead of the defaults (the e2e test apps carry them), and the flatpak
-// to call (tests). Nothing else of the sandbox's environment: the host
-// side runs in the host session's, with the host's XDG directories.
-var forwardedEnv = []string{names.Env("CONFIG"), names.Env("STATE"), names.Env("FLATPAK")}
-
-// viaHost runs `flatpark-spawn ARGS` (set, check APP-ID) on the host, from
-// inside an app: this same binary, started through HostCommand like the
-// agent, with our stdio; its exit status is ours. Without the app's
-// talk-name (or a session bus) it cannot: exit 2 with what to do.
-func viaHost(args []string, stderr io.Writer) int {
-	env := map[string]string{}
-	for _, k := range forwardedEnv {
-		if v := os.Getenv(k); filepath.IsAbs(v) {
-			env[k] = v
-		}
-	}
-	r, err := sandbox.StartCLI(args, env)
+// hostOnly says, in a sandbox, that cmd works on the host: run this same
+// file there (the payload has the same path on the host), or use Parkland.
+// Exit 2.
+func hostOnly(cmd string, stderr io.Writer) int {
+	exe, err := sandbox.HostExecutable()
 	if err != nil {
-		noHost(args, err, stderr)
-		return 2
+		exe = names.Name
 	}
-	ws := r.Wait(nil)
-	r.Close()
-	sandbox.ExitWith(ws)
-	return 125 // not reached
-}
-
-// noHost says why `set`/`check APP-ID` could not reach the host, and how to
-// make it: the app running it needs the talk-name, first for this one run
-// (flatpak run --talk-name), else for good (an override, which also
-// switches flatpark-spawn on for that app).
-func noHost(args []string, err error, stderr io.Writer) {
-	self := os.Getenv("FLATPAK_ID")
-	if self == "" {
-		self = "<app-id>"
-	}
-	fmt.Fprintf(stderr, "%s: %s: cannot reach the host from %s: %v\n", names.Name, args[0], self, err)
-	fmt.Fprintf(stderr, "It runs on the host, which needs this app to have --talk-name=%s. Give it that for this one run:\n", talkName)
-	fmt.Fprintf(stderr, "  flatpak run --talk-name=%s --command=%s %s %s\n", talkName, names.Name, self, shellJoin(args))
-	fmt.Fprintf(stderr, "or for good, on the host, and run this again:\n")
-	fmt.Fprintf(stderr, "  flatpak override --user --talk-name=%s %s\n", talkName, self)
-	fmt.Fprintf(stderr, "(that also switches flatpark-spawn on for %s from then on, at its level: default: unless it has its own)\n", self)
-	fmt.Fprintf(stderr, "(The FlatPark manager does the same without a terminal.)\n")
-}
-
-// shellJoin quotes args for a POSIX shell.
-func shellJoin(args []string) string {
-	out := make([]string, len(args))
-	for i, a := range args {
-		out[i] = a
-		if a == "" || strings.Trim(a, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_./=+:,@%-") != "" {
-			out[i] = "'" + strings.ReplaceAll(a, "'", `'\''`) + "'"
-		}
-	}
-	return strings.Join(out, " ")
-}
-
-// hostCLI is the host end of viaHost: `--x-cli set ...` or `--x-cli check
-// APP-ID`, run as /proc/self/fd/N by HostCommand.
-func hostCLI(args []string) int {
-	// fd SelfFD is this executable: not for flatpak and other children.
-	unix.CloseOnExec(agent.SelfFD)
-	switch {
-	case len(args) >= 1 && args[0] == "set":
-		return runSet(args[1:], os.Stdout, os.Stderr)
-	case len(args) == 2 && args[0] == "check" && spawnconf.ValidAppID(args[1]):
-		return checkApp(args[1], os.Stdout, os.Stderr)
-	}
-	fmt.Fprintf(os.Stderr, "%s: %s: expected set ... or check APP-ID\n", names.Name, names.ModeCLI)
+	fmt.Fprintf(stderr, "%s: %s works on the host: run `%s %s ...` there, or use Parkland\n", names.Name, cmd, exe, cmd)
 	return 2
 }
 
@@ -230,7 +160,7 @@ func runSet(args []string, stdout, stderr io.Writer) int {
 		return 0
 	}
 	if sandboxed() {
-		return viaHost(append([]string{"set"}, args...), stderr)
+		return hostOnly("set", stderr)
 	}
 	app, ops, err := parseSet(args)
 	if err != nil {
@@ -280,133 +210,16 @@ func runSet(args []string, stdout, stderr io.Writer) int {
 		return 0
 	}
 	if app == "" {
-		return setDefaultReport(res, stdout, stderr)
+		for _, n := range res.Effect("").Notes() {
+			fmt.Fprintf(stdout, "apps that follow the global settings: %s\n", n)
+		}
+		return syncAll(newDeploy(), stdout, stderr)
 	}
 	eff := res.Effect(app)
 	for _, n := range eff.Notes() {
 		fmt.Fprintf(stdout, "%s: %s\n", app, n)
 	}
-	return syncPermission(app, res, ops, stdout, stderr)
-}
-
-// syncPermission makes the app's talk-name follow a level set by this run:
-// off takes it away, a level of the app's own (not off) grants it. Only
-// a level=... or --reset does that; a list alone does not touch
-// permissions. When the app is left without apps.<id> (--reset, or
-// level=default with nothing else in it) it follows default:, and its
-// permission stays as the user gave it: said so, with a warning when the
-// two no longer match.
-func syncPermission(app string, res spawnconf.Result, ops []spawnconf.Op, stdout, stderr io.Writer) int {
-	levelSet := false
-	for _, o := range ops {
-		levelSet = levelSet || o.Kind == spawnconf.OpSetLevel || o.Kind == spawnconf.OpClearLevel || o.Kind == spawnconf.OpDeleteApp
-	}
-	eff := spawnconf.Resolve(res.After, app)
-	has, known := hasTalkName(app)
-	var want bool
-	switch {
-	case !levelSet:
-		if known && !has && eff.Configured && eff.Level != spawnconf.Off {
-			fmt.Fprintf(stdout, "%s: has no --talk-name=%s, so flatpark-spawn does nothing for it; %s set %s level=%s grants it\n",
-				app, talkName, names.Name, app, eff.Level)
-		}
-		return 0
-	case eff.Configured && eff.Level == spawnconf.Off:
-		want = false
-	case eff.Configured:
-		want = true
-	default: // no apps.<id> left, also when default: is off
-		perm := "unknown: flatpak info " + app + " failed"
-		if known {
-			perm = permText(has)
-		}
-		fmt.Fprintf(stdout, "permission: left as it is (%s); %s now follows default: %s\n", perm, app, eff.Level)
-		if known && mismatch(eff, has) {
-			fmt.Fprintf(stdout, "! %s is at level off but can still reach the host itself; %s set %s level=off removes the permission\n",
-				app, names.Name, app)
-		}
-		return 0
-	}
-	if known && has == want {
-		state := "has"
-		if !has {
-			state = "has no"
-		}
-		fmt.Fprintf(stdout, "permission: %s %s already\n", state, talkName)
-		return 0
-	}
-	flag := "--talk-name=" + talkName
-	if !want {
-		flag = "--no-talk-name=" + talkName
-	}
-	argv := []string{"override", "--user", flag, app}
-	if out, err := flatpak(argv...).CombinedOutput(); err != nil {
-		fmt.Fprintf(stderr, "%s: set: %s was changed, but the permission was not: flatpak %s: %v\n%s",
-			names.Name, shortHome(res.File), strings.Join(argv, " "), err, out)
-		fmt.Fprintf(stderr, "%s: set: run it yourself: flatpak %s\n", names.Name, strings.Join(argv, " "))
-		return 1
-	}
-	fmt.Fprintf(stdout, "permission: flatpak %s\n", strings.Join(argv, " "))
-	if !want {
-		if has, known := hasTalkName(app); known && has {
-			fmt.Fprintf(stdout, "! %s still reaches %s (the whole session bus, or a wildcard name): it can still run commands on the host\n", app, talkName)
-		}
-	}
-	return 0
-}
-
-// setDefaultReport: after a change of the global settings, which apps'
-// permission no longer matches their level, by the FlatPark manager's rule
-// (level off with the permission, or a level of the app's own without
-// it). Only a change between off and another level can make one.
-func setDefaultReport(res spawnconf.Result, stdout, stderr io.Writer) int {
-	for _, n := range res.Effect("").Notes() {
-		fmt.Fprintf(stdout, "apps that follow the global settings: %s\n", n)
-	}
-	if (res.Before.Default == spawnconf.Off) == (res.After.Default == spawnconf.Off) {
-		return 0
-	}
-	apps, err := spawnApps()
-	if err != nil {
-		fmt.Fprintf(stderr, "%s: set: cannot list the installed apps: %v\n", names.Name, err)
-		return 1
-	}
-	var bad []string
-	for _, id := range apps {
-		has, known := hasTalkName(id)
-		if !known {
-			continue
-		}
-		before, after := spawnconf.Resolve(res.Before, id), spawnconf.Resolve(res.After, id)
-		if !mismatch(before, has) && mismatch(after, has) {
-			bad = append(bad, fmt.Sprintf("  %s: level %s, %s", id, after.Level, permText(has)))
-		}
-	}
-	if len(bad) > 0 {
-		fmt.Fprintln(stdout, "Permission and level no longer match (set a level for each, which also sets its permission):")
-		for _, b := range bad {
-			fmt.Fprintln(stdout, b)
-		}
-	}
-	return 0
-}
-
-func permText(has bool) string {
-	if has {
-		return "has --talk-name=" + talkName
-	}
-	return "no --talk-name=" + talkName
-}
-
-// mismatch is the FlatPark manager's rule: level off while the app has the
-// permission (it can still reach the host itself), or a level set for the
-// app without the permission (flatpark-spawn then does nothing). An app
-// that only follows default: without the permission is simply off.
-func mismatch(eff spawnconf.Effective, has bool) bool {
-	if eff.Level == spawnconf.Off {
-		return has
-	}
-	return !has && eff.Configured
+	return syncOne(newDeploy(), app, true, stdout, stderr)
 }
 
 // flatpak runs the host's flatpak: FLATPARK_SPAWN_FLATPAK when it is an
@@ -428,100 +241,16 @@ func hasTalkName(app string) (has, known bool) {
 	if err != nil {
 		return false, false
 	}
-	return talkIn(out), true
-}
-
-// talkIn reads the session bus access to org.freedesktop.Flatpak from
-// keyfile permissions: talk or own, by its name or a name.* above it, or
-// the whole session bus.
-func talkIn(perms []byte) bool {
-	group := ""
-	sc := bufio.NewScanner(bytes.NewReader(perms))
-	for sc.Scan() {
-		l := strings.TrimSpace(sc.Text())
-		if strings.HasPrefix(l, "[") && strings.HasSuffix(l, "]") {
-			group = l[1 : len(l)-1]
-			continue
-		}
-		k, v, ok := strings.Cut(l, "=")
-		if !ok {
-			continue
-		}
-		switch group {
-		case "Context":
-			if k == "sockets" {
-				for _, s := range strings.Split(v, ";") {
-					if s == "session-bus" {
-						return true
-					}
-				}
-			}
-		case "Session Bus Policy":
-			if v != "talk" && v != "own" {
-				continue
-			}
-			if k == talkName {
-				return true
-			}
-			if p, ok := strings.CutSuffix(k, ".*"); ok && strings.HasPrefix(talkName, p+".") {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-// spawnApps are the installed apps (user and system installations) whose
-// metadata names the extension.
-func spawnApps() ([]string, error) {
-	dirs := []string{userInstallation()}
-	if out, err := flatpak("--installations").Output(); err == nil {
-		for _, l := range strings.Split(strings.TrimSpace(string(out)), "\n") {
-			if filepath.IsAbs(l) {
-				dirs = append(dirs, l)
-			}
-		}
-	} else {
-		dirs = append(dirs, "/var/lib/flatpak")
-	}
-	seen := map[string]bool{}
-	var out []string
-	for _, d := range dirs {
-		ents, err := os.ReadDir(filepath.Join(d, "app"))
-		if err != nil && !errors.Is(err, fs.ErrNotExist) {
-			return nil, err
-		}
-		for _, e := range ents {
-			id := e.Name()
-			b, err := os.ReadFile(filepath.Join(d, "app", id, "current", "active", "metadata"))
-			if err != nil || seen[id] || !bytes.Contains(b, []byte("[Extension "+names.ExtID+"]")) {
-				continue
-			}
-			seen[id] = true
-			out = append(out, id)
-		}
-	}
-	sort.Strings(out)
-	return out, nil
-}
-
-func userInstallation() string {
-	if d := os.Getenv("FLATPAK_USER_DIR"); filepath.IsAbs(d) {
-		return d
-	}
-	if d := os.Getenv("XDG_DATA_HOME"); filepath.IsAbs(d) {
-		return filepath.Join(d, "flatpak")
-	}
-	return filepath.Join(os.Getenv("HOME"), ".local/share/flatpak")
+	return deploy.ParseMetadata(out).Talks, true
 }
 
 // checkApp is `flatpark-spawn check APP-ID` on the host: the app's level
-// and where it comes from, its lists with what is inherited, its
-// permission, and the host agent's status file. Exit 1 for anything
-// marked ✗.
+// and where it comes from, its lists with what is inherited, whether
+// flatpark-spawn is switched on for it (and can reach the host), and the
+// host agent's status file. Exit 1 for anything marked ✗.
 func checkApp(app string, w io.Writer, stderr io.Writer) int {
 	if sandboxed() {
-		return viaHost([]string{"check", app}, stderr)
+		return hostOnly("check", stderr)
 	}
 	status := 0
 	paths := spawnconf.HostPaths(os.Getenv)
@@ -584,29 +313,43 @@ func checkApp(app string, w io.Writer, stderr io.Writer) int {
 		list(spawnconf.KeyLocal, cfg.Local, own.Local, eff.Local)
 		list(spawnconf.KeyShims, cfg.Shims, own.Shims, eff.Shims)
 	}
+	d := newDeploy()
+	sw, swErr := d.State(app)
 	has, known := hasTalkName(app)
 	switch {
-	case !known:
-		fmt.Fprintf(w, "  permission ? (flatpak info %s failed: not installed?)\n", app)
-	case eff.Level == spawnconf.Off && has:
-		fmt.Fprintf(w, "  permission ✗ the level is off, but the app has --talk-name=%s and can still reach the host itself\n", talkName)
-		fmt.Fprintf(w, "             flatpak override --user --no-talk-name=%s %s\n", talkName, app)
+	case swErr != nil:
+		fmt.Fprintf(w, "  %-10s ✗ %v\n", "switch", swErr)
 		status = 1
-	case mismatch(eff, has):
-		fmt.Fprintf(w, "  permission ✗ no --talk-name=%s: flatpark-spawn does nothing for this app (%s set %s level=%s grants it)\n",
-			talkName, names.Name, app, eff.Level)
-		status = 1
-	case has:
-		fmt.Fprintf(w, "  permission ✓ --talk-name=%s\n", talkName)
+	case !sw.On:
+		fmt.Fprintf(w, "  %-10s off: %s does nothing for this app (%s enable %s, or Parkland)\n", "switch", names.Name, names.Name, app)
 	default:
-		fmt.Fprintf(w, "  permission - no --talk-name=%s: flatpark-spawn is off for this app\n", talkName)
+		how := "the manifest's or the user's talk-name"
+		if sw.Talk {
+			how = "talk-name added by the switch"
+		}
+		extra := ""
+		if len(sw.FS) > 0 {
+			extra = ", " + strings.Join(sw.FS, " and ") + " added for level full"
+		}
+		fmt.Fprintf(w, "  %-10s on (payload %s, %s%s)\n", "switch", sw.Version, how, extra)
+		if _, err := os.Stat(d.Lib(sw.Version)); err != nil {
+			fmt.Fprintf(w, "  %-10s ✗ the payload %s is not there: %s sync, or %s disable %s\n", "", d.PayloadDir(sw.Version), names.Name, names.Name, app)
+			status = 1
+		}
+		if known && !has {
+			fmt.Fprintf(w, "  %-10s ✗ no --talk-name=%s after the overrides (revoked by a user or global override): nothing reaches the host\n", "", talkName)
+			status = 1
+		}
+	}
+	if !known {
+		fmt.Fprintf(w, "  %-10s ? flatpak info %s failed: not installed?\n", "", app)
 	}
 
 	file := paths.StatusFile(app)
 	st, err := paths.ReadStatus(app)
 	switch {
 	case errors.Is(err, fs.ErrNotExist):
-		fmt.Fprintf(w, "\nstatus: %s: none yet (the host side writes it when the app starts)\n", shortHome(file))
+		fmt.Fprintf(w, "\nstatus: %s: none yet (the host side writes it at the app's first request)\n", shortHome(file))
 		return status
 	case err != nil:
 		fmt.Fprintf(w, "\nstatus: ✗ %v\n", err)

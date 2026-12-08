@@ -14,6 +14,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/flatpark/flatpark-spawn/internal/names"
+	"github.com/flatpark/flatpark-spawn/internal/policyfile"
 	"github.com/flatpark/flatpark-spawn/internal/proto"
 	"github.com/flatpark/flatpark-spawn/spawnconf"
 )
@@ -21,19 +22,17 @@ import (
 // Host fds set up by the sandbox side through HostCommand's fd map.
 const (
 	ControlFD = 3 // SOCK_SEQPACKET, one proto.Reply (or SCM_RIGHTS for sockets)
-	SelfFD    = 4 // this executable, which HostCommand runs as /proc/self/fd/4
 	// CttyFD, when present, is a PTY slave to become the command's
 	// controlling terminal: the sandbox passes it when the caller is on a
 	// terminal but stdin is not (`ls | fzf`), where the session helper
 	// does not set one up.
 	CttyFD  = 5
 	CttyArg = "--ctty" // internal argv marker: CttyFD was intentionally mapped
-	// ConfigArg=PATH: read this configuration file instead of the default
-	// (the sandbox's FLATPARK_SPAWN_CONFIG; tests and trying a file out).
-	ConfigArg = "--config="
-	// StateArg=DIR: the state directory for the status files instead of
-	// the default (the sandbox's FLATPARK_SPAWN_STATE; tests).
-	StateArg = "--state="
+	// RootArg=DIR: ROOT, where config.yaml, the status files and the apps'
+	// directories are, instead of the default (the sandbox's
+	// FLATPARK_SPAWN_ROOT, which the override that switches the app on
+	// sets: spawnconf.RootPath).
+	RootArg = "--root="
 	// AppArg=ID: the app the request comes from, as the sandbox's
 	// FLATPAK_ID says (checked: AppID).
 	AppArg = "--app="
@@ -54,7 +53,6 @@ const (
 	ModeLookup = "lookup" // CWD NAME
 	ModeLogin  = "login"  // CWD: the user's login shell
 	ModeSocket = "socket" // DOMAIN TYPE PROTOCOL COUNT
-	ModeProbe  = "probe"  // CWD: an app's start: its level and shims (Report)
 	ModeCheck  = "check"  // CWD: the configuration report (Report)
 	// ModePolicy: CWD: nothing but the app's policy (None, with the policy
 	// as every answer has it): the preload library's refresh of a policy
@@ -95,9 +93,9 @@ func fail(format string, a ...any) int {
 
 // flags are the agent's options, before the mode's arguments.
 type flags struct {
-	ctty          bool
-	config, state string
-	app, via      string
+	ctty     bool
+	root     string
+	app, via string
 }
 
 // request is one agent run: the configuration, the app's policy and how
@@ -105,6 +103,7 @@ type flags struct {
 type request struct {
 	flags
 	mode    string
+	config  string
 	cfg     spawnconf.Config
 	exists  bool
 	loadErr error
@@ -124,10 +123,28 @@ func (q *request) kind() spawnconf.Request {
 	return spawnconf.ReqAuto
 }
 
-// reply sends r with the app's policy.
+// reply writes the app's policy file, then sends r. The file comes first:
+// a new generation empties the app's lookup cache, and the sandbox side
+// records this answer's entry into the emptied one.
 func (q *request) reply(r proto.Reply) error {
-	r.Policy = q.policy.Text()
+	q.storePolicy()
 	return send(r)
+}
+
+// storePolicy writes the app's policy file, ROOT/apps/<app>/policy, the
+// same path in the app's sandbox (policyfile.Store: a new file renamed in
+// place, the mtime renewed when it is half stale). Only for an app that is
+// switched on (its directory exists: deploy made it) and whose id the
+// agent knows; a failure never stops a request.
+func (q *request) storePolicy() {
+	if q.eff.AppID == "" {
+		return
+	}
+	dir := filepath.Join(q.root, names.AppsDir, q.eff.AppID)
+	if st, err := os.Lstat(dir); err != nil || !st.IsDir() {
+		return
+	}
+	_ = policyfile.Store(dir, q.policy.Text())
 }
 
 // denied answers a request the app's level does not allow.
@@ -147,20 +164,15 @@ func Run(args []string) int {
 		return fail("agent: no mode")
 	}
 	q := &request{mode: args[0]}
-	q.config = spawnconf.Path(os.Getenv)
-	q.state = spawnconf.StatePath(os.Getenv)
+	q.root = spawnconf.RootPath(os.Getenv)
 	args = args[1:]
 	for len(args) > 0 {
 		a := args[0]
 		if a == CttyArg {
 			q.ctty = true
-		} else if p, ok := strings.CutPrefix(a, ConfigArg); ok {
+		} else if p, ok := strings.CutPrefix(a, RootArg); ok {
 			if filepath.IsAbs(p) {
-				q.config = filepath.Clean(p)
-			}
-		} else if p, ok := strings.CutPrefix(a, StateArg); ok {
-			if filepath.IsAbs(p) {
-				q.state = filepath.Clean(p)
+				q.root = filepath.Clean(p)
 			}
 		} else if p, ok := strings.CutPrefix(a, AppArg); ok {
 			q.app = p
@@ -171,7 +183,15 @@ func Run(args []string) int {
 		}
 		args = args[1:]
 	}
-	q.paths = spawnconf.Paths{Config: q.config, State: q.state}
+	q.paths = spawnconf.PathsIn(q.root)
+	q.config = q.paths.Config
+	if q.root == spawnconf.RootPath(os.Getenv) {
+		// A 0.3 config.yaml comes into ROOT once (only for the default
+		// ROOT: see spawnconf.MigrateConfig).
+		if _, err := spawnconf.MigrateConfig(os.Getenv); err != nil {
+			fmt.Fprintf(os.Stderr, "%s: moving config.yaml into %s: %v\n", names.Name, q.root, err)
+		}
+	}
 	q.cfg, q.exists, q.loadErr = spawnconf.Load(q.config, os.Getenv("HOME"))
 	q.eff = spawnconf.Resolve(q.cfg, AppID(ControlFD, q.app, "/proc"))
 	q.policy = proto.Policy{Level: string(q.eff.Level), Forward: q.eff.Forward, Local: q.eff.Local}.
@@ -188,11 +208,14 @@ func Run(args []string) int {
 		return fail("agent: %v", err)
 	}
 	q.session = proto.EnvHashes(os.Environ())
+	if q.mode != ModeCheck {
+		q.autoShims()
+	}
 	if len(args) == 0 {
 		return fail("agent: %s needs a working directory", q.mode)
 	}
 	cwd := args[0]
-	if q.mode == ModeProbe || q.mode == ModeCheck || q.mode == ModePolicy {
+	if q.mode == ModeCheck || q.mode == ModePolicy {
 		// The report carries the errors (a refresh: the status file, and
 		// the app's next request); no warning of our own.
 		if st, err := os.Stat(cwd); err != nil || !st.IsDir() {
@@ -206,16 +229,11 @@ func Run(args []string) int {
 	lp := NewLoginPath(os.Getenv, CacheDir(os.Getenv), cwd)
 	s := &Search{LP: lp, Cfg: q.cfg, Policy: q.policy.Gen}
 	switch q.mode {
-	case ModeProbe, ModeCheck:
+	case ModeCheck:
 		if len(args) != 1 {
 			return fail("agent: %s needs cwd", q.mode)
 		}
-		var r spawnconf.Report
-		if q.mode == ModeProbe {
-			r = q.probe(s, cwd)
-		} else {
-			r = s.Report(q.config, q.exists, q.loadErr, q.eff.Shims)
-		}
+		r := s.Report(q.config, q.exists, q.loadErr, q.eff.Shims)
 		r.AppID, r.Level, r.Configured = q.eff.AppID, q.eff.Level, q.eff.Configured
 		if q.reply(proto.Reply{Kind: proto.Report, Msg: r.Encode()}) != nil {
 			return 125
@@ -274,30 +292,6 @@ func Run(args []string) int {
 		return q.execMode(s, overlay, args[0], lp.Shell, []string{lp.Shell, "-l"})
 	}
 	return fail("agent: unknown mode %q", q.mode)
-}
-
-// probe is an app's start: the level, where the shims resolve, and the
-// status file in full. Nothing to look up (level off, no shims and no
-// forward, or a broken file) runs no login shell.
-func (q *request) probe(s *Search, cwd string) spawnconf.Report {
-	r := spawnconf.Report{File: q.config, Exists: q.exists, Cwd: cwd, UseLogin: q.cfg.UseLoginShellPath, Default: q.cfg.Default}
-	st := spawnconf.Status{Level: q.eff.Level, Generation: q.policy.Gen}
-	switch {
-	case q.loadErr != nil:
-		r = s.Report(q.config, q.exists, q.loadErr, nil)
-		st.ConfigError = q.loadErr.Error()
-	case q.eff.Level == spawnconf.Off:
-	case len(q.eff.Shims) > 0 || len(q.eff.Forward) > 0:
-		r = s.Report(q.config, q.exists, nil, q.eff.Shims)
-		for _, sh := range r.Shims {
-			st.Shims = append(st.Shims, spawnconf.Lookup{Name: sh.Name, Path: sh.Path, Missing: sh.Path == ""})
-		}
-		st.Forward, _ = s.Lookups(q.eff.Forward, true)
-	}
-	if q.eff.AppID != "" {
-		_ = writeStatus(q.paths, q.eff.AppID, st)
-	}
-	return r
 }
 
 // status brings the app's status file up to date after the configuration
@@ -366,7 +360,6 @@ func (q *request) execMode(s *Search, overlay map[string]string, cwd, target str
 		return 125
 	}
 	unix.CloseOnExec(ControlFD)
-	unix.CloseOnExec(SelfFD)
 	env := ExecEnv(os.Environ(), overlay, path, lp.Shell)
 	err := syscall.Exec(full, argv, env)
 	if errors.Is(err, syscall.ENOEXEC) {

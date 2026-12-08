@@ -7,6 +7,7 @@ package spawnconf
 const (
 	projectName = "flatpark-spawn"
 	envPrefix   = "FLATPARK_SPAWN"
+	compatName  = "host-spawn"
 )
 
 // envName is the name of one of the project's environment variables.

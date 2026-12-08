@@ -61,15 +61,22 @@ func TestRecord(t *testing.T) {
 	}
 }
 
-// pol is the policy the agent sends with the answers below; their
+// pol is the policy the agent writes before the answers below; their
 // generations end in its generation, as the agent makes them.
 const pol = "gen P\nlevel full\n"
+
+// answer is an agent's answer as the sandbox sees it: the agent has
+// written the app's policy file (policyfile.Store) before it replies.
+func answer(c Cache, name string, r proto.Reply, policy string) {
+	c.StorePolicy(policy)
+	c.RecordReply(name, r)
+}
 
 func TestLookupForDirectStarts(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "cache")
 	now := time.Unix(1_800_000_000, 0)
 	c := Cache{Dir: dir, Cwd: "/home/me/project", Now: func() time.Time { return now }}
-	c.RecordReply("git", proto.Reply{Kind: proto.Found, Gen: "g.P", Policy: pol, Path: "/usr/bin/git", LoginPath: "/a:/usr/bin", Shell: "/bin/zsh"})
+	answer(c, "git", proto.Reply{Kind: proto.Found, Gen: "g.P", Path: "/usr/bin/git", LoginPath: "/a:/usr/bin", Shell: "/bin/zsh"}, pol)
 	hit, ok := c.Lookup("git")
 	if !ok || hit.Path != "/usr/bin/git" || hit.LoginPath != "/a:/usr/bin" || hit.Shell != "/bin/zsh" {
 		t.Fatalf("%+v %v", hit, ok)
@@ -79,7 +86,7 @@ func TestLookupForDirectStarts(t *testing.T) {
 		t.Fatal("an entry as old as PosTTL goes through the agent again")
 	}
 	// The agent answers again: the entry is fresh once more.
-	c.RecordReply("git", proto.Reply{Kind: proto.Found, Gen: "g.P", Policy: pol, Path: "/usr/bin/git", LoginPath: "/a:/usr/bin"})
+	answer(c, "git", proto.Reply{Kind: proto.Found, Gen: "g.P", Path: "/usr/bin/git", LoginPath: "/a:/usr/bin"}, pol)
 	if _, ok := c.Lookup("git"); !ok {
 		t.Fatal("re-recorded entry must be fresh")
 	}
@@ -87,7 +94,7 @@ func TestLookupForDirectStarts(t *testing.T) {
 	entry := filepath.Join(c.HostDir(), "git")
 	st1, _ := os.Stat(entry)
 	now = now.Add(time.Second)
-	c.RecordReply("git", proto.Reply{Kind: proto.Found, Gen: "g.P", Policy: pol, Path: "/usr/bin/git", LoginPath: "/a:/usr/bin"})
+	answer(c, "git", proto.Reply{Kind: proto.Found, Gen: "g.P", Path: "/usr/bin/git", LoginPath: "/a:/usr/bin"}, pol)
 	if st2, _ := os.Stat(entry); !st2.ModTime().Equal(st1.ModTime()) {
 		t.Fatal("rewritten although unchanged")
 	}
@@ -96,11 +103,11 @@ func TestLookupForDirectStarts(t *testing.T) {
 	if _, ok := c.Lookup("bare"); ok {
 		t.Fatal("an entry without a path is not a hit")
 	}
-	c.RecordReply("ls", proto.Reply{Kind: proto.Found, Gen: "g.P", Policy: pol, Path: "/usr/bin/other", LoginPath: "/usr/bin"})
+	answer(c, "ls", proto.Reply{Kind: proto.Found, Gen: "g.P", Path: "/usr/bin/other", LoginPath: "/usr/bin"}, pol)
 	if _, ok := c.Lookup("ls"); ok {
 		t.Fatal("a path whose basename is not the name is not a hit")
 	}
-	c.RecordReply("gone", proto.Reply{Kind: proto.None, Gen: "g.P", Policy: pol})
+	answer(c, "gone", proto.Reply{Kind: proto.None, Gen: "g.P"}, pol)
 	if _, ok := c.Lookup("gone"); ok {
 		t.Fatal("a negative answer is not a hit")
 	}
@@ -113,8 +120,8 @@ func TestCachePerDirectory(t *testing.T) {
 	now := func() time.Time { return time.Unix(1_800_000_000, 0) }
 	a := Cache{Dir: root, Cwd: "/home/me/proj-a", Now: now}
 	b := Cache{Dir: root, Cwd: "/home/me/proj-b", Now: now}
-	a.RecordReply("node", proto.Reply{Kind: proto.Found, Gen: "ga.P", Policy: pol, Path: "/mise/node/20/bin/node", LoginPath: "/mise/node/20/bin:/usr/bin"})
-	b.RecordReply("node", proto.Reply{Kind: proto.Found, Gen: "gb.P", Policy: pol, Path: "/mise/node/22/bin/node", LoginPath: "/mise/node/22/bin:/usr/bin"})
+	answer(a, "node", proto.Reply{Kind: proto.Found, Gen: "ga.P", Path: "/mise/node/20/bin/node", LoginPath: "/mise/node/20/bin:/usr/bin"}, pol)
+	answer(b, "node", proto.Reply{Kind: proto.Found, Gen: "gb.P", Path: "/mise/node/22/bin/node", LoginPath: "/mise/node/22/bin:/usr/bin"}, pol)
 	ha, okA := a.Lookup("node")
 	hb, okB := b.Lookup("node")
 	if !okA || !okB || ha.Path != "/mise/node/20/bin/node" || hb.Path != "/mise/node/22/bin/node" || ha.LoginPath == hb.LoginPath {
@@ -123,7 +130,7 @@ func TestCachePerDirectory(t *testing.T) {
 	if a.HostDir() == b.HostDir() {
 		t.Fatal("same preload directory for two cwds")
 	}
-	a.RecordReply("only-a", proto.Reply{Kind: proto.Found, Gen: "ga.P", Policy: pol, Path: "/a/bin/only-a", LoginPath: "/a/bin"})
+	answer(a, "only-a", proto.Reply{Kind: proto.Found, Gen: "ga.P", Path: "/a/bin/only-a", LoginPath: "/a/bin"}, pol)
 	if _, ok := b.Lookup("only-a"); ok {
 		t.Fatal("proj-a's answer used in proj-b")
 	}
@@ -172,7 +179,7 @@ func TestHostEnv(t *testing.T) {
 	in := []string{
 		"PATH=/app/bin:/usr/bin", "HOME=/home/me", "TERM=xterm-256color",
 		"GIT_TERMINAL_PROMPT=0", "LC_ALL=C", "CI=1",
-		"LD_PRELOAD=/app/lib/flatpark-spawn/lib/libflatpark-spawn.so",
+		"LD_PRELOAD=/home/me/.local/share/flatpak/flatpark-spawn/0.4.0/lib/libflatpark-spawn.so",
 		"ZYPAK_LD_PRELOAD=x", "FLATPAK_ID=org.x", "FLATPARK_SPAWN_ENABLE=1",
 		"BASH_FUNC_command_not_found_handle%%=() { :; }",
 		"XDG_CONFIG_HOME=/home/me/.var/app/org.x/config", "XDG_DATA_DIRS=/app/share:/usr/share",
@@ -249,8 +256,8 @@ func TestPolicyFile(t *testing.T) {
 	if e := PolicyEffective(proto.Policy{}); e.Level != spawnconf.Explicit {
 		t.Fatalf("no policy is explicit: %+v", e)
 	}
-	a.RecordReply("git", proto.Reply{Kind: proto.Found, Gen: "g.P", Policy: pol, Path: "/usr/bin/git", LoginPath: "/usr/bin"})
-	b.RecordReply("git", proto.Reply{Kind: proto.Found, Gen: "g.P", Policy: pol, Path: "/usr/bin/git", LoginPath: "/usr/bin"})
+	answer(a, "git", proto.Reply{Kind: proto.Found, Gen: "g.P", Path: "/usr/bin/git", LoginPath: "/usr/bin"}, pol)
+	answer(b, "git", proto.Reply{Kind: proto.Found, Gen: "g.P", Path: "/usr/bin/git", LoginPath: "/usr/bin"}, pol)
 	if p, ok := ReadPolicy(dir); !ok || p.Gen != "P" || p.Level != "full" {
 		t.Fatalf("policy %+v %v", p, ok)
 	}
@@ -258,7 +265,7 @@ func TestPolicyFile(t *testing.T) {
 		t.Fatal("a direct start under the policy in force")
 	}
 	st1, _ := os.Stat(PolicyFile(dir))
-	a.RecordReply("", proto.Reply{Kind: proto.Report, Policy: pol})
+	answer(a, "", proto.Reply{Kind: proto.Report}, pol)
 	if st2, _ := os.Stat(PolicyFile(dir)); !st2.ModTime().Equal(st1.ModTime()) {
 		t.Fatal("an unchanged policy is not rewritten (the preload library rereads on a change)")
 	}
@@ -268,7 +275,7 @@ func TestPolicyFile(t *testing.T) {
 	if err := os.Chtimes(PolicyFile(dir), aged, aged); err != nil {
 		t.Fatal(err)
 	}
-	a.RecordReply("", proto.Reply{Kind: proto.Report, Policy: pol})
+	answer(a, "", proto.Reply{Kind: proto.Report}, pol)
 	if st3, _ := os.Stat(PolicyFile(dir)); time.Since(st3.ModTime()) > 5*time.Second {
 		t.Fatalf("an aged, unchanged policy kept its mtime %v", st3.ModTime())
 	}
@@ -281,7 +288,7 @@ func TestPolicyFile(t *testing.T) {
 		t.Fatal(err)
 	}
 	// An answer in a brings a new policy: everything cached goes, b too.
-	a.RecordReply("cat", proto.Reply{Kind: proto.Denied, Policy: "gen Q\nlevel listed\nforward git\n"})
+	answer(a, "cat", proto.Reply{Kind: proto.Denied}, "gen Q\nlevel listed\nforward git\n")
 	if _, err := os.Stat(b.CwdDir()); !errors.Is(err, fs.ErrNotExist) {
 		t.Fatalf("b's entries survived a new policy: %v", err)
 	}

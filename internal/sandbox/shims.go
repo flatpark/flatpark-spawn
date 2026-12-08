@@ -14,18 +14,28 @@ import (
 	"github.com/flatpark/flatpark-spawn/internal/names"
 )
 
-// ShimDir is this app's shim directory: FLATPARK_SPAWN_SHIMS (set by
-// enable.sh, which puts it first in PATH), else the same path derived from
-// XDG_RUNTIME_DIR and FLATPAK_ID; "" when neither is known.
+// ShimDir is this app's shim directory: FLATPARK_SPAWN_SHIMS (set by the
+// app's override; the preload library puts it first in PATH), "" without
+// one.
 func ShimDir() string {
 	if d := os.Getenv(names.Env("SHIMS")); filepath.IsAbs(d) {
 		return filepath.Clean(d)
 	}
-	run, id := os.Getenv("XDG_RUNTIME_DIR"), os.Getenv("FLATPAK_ID")
-	if !filepath.IsAbs(run) || id == "" || strings.ContainsRune(id, '/') {
-		return ""
+	return ""
+}
+
+// AutoShimDir is this app's automatic shim directory (agent.AutoDir):
+// <cache>/auto-<version>, "" without a cache directory.
+func AutoShimDir() string {
+	if d := os.Getenv(names.Env("CACHE")); filepath.IsAbs(d) {
+		return filepath.Join(filepath.Clean(d), names.AutoDir+"-"+names.Version)
 	}
-	return filepath.Join(run, "app", id, names.Name, names.ShimDir)
+	return ""
+}
+
+// WithoutShims is a PATH value without either shim directory.
+func WithoutShims(path string) string {
+	return WithoutDir(WithoutDir(path, ShimDir()), AutoShimDir())
 }
 
 // InShimDir reports whether path is <dir>/<valid name> (literally: no
@@ -56,13 +66,13 @@ func WithoutDir(path, dir string) string {
 	return strings.Join(out, string(filepath.ListSeparator))
 }
 
-// LocalPath finds name in the sandbox's PATH, the shim directory left out:
-// a shim is not the sandbox's own copy.
+// LocalPath finds name in the sandbox's PATH, both shim directories left
+// out: a shim is not the sandbox's own copy.
 func LocalPath(name string) (string, bool) {
 	if strings.ContainsRune(name, '/') {
 		return "", false
 	}
-	return agent.LookPath(name, WithoutDir(os.Getenv("PATH"), ShimDir()))
+	return agent.LookPath(name, WithoutShims(os.Getenv("PATH")))
 }
 
 // staleAfter: a <dir>.tmp-<pid> older than this was left by a run that

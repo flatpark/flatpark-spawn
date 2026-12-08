@@ -19,10 +19,9 @@ type levelScenario struct {
 	file string // "" means argv[0]
 	argv []string
 	// search: the caller searches PATH itself (execvp); for bare names.
-	search   bool
-	cwd      string // "" means testCwd
-	envLocal string // FLATPARK_SPAWN_LOCAL
-	tmp      bool   // --filesystem=/tmp
+	search bool
+	cwd    string // "" means testCwd
+	tmp    bool   // --filesystem=/tmp
 	// shell: bash's command_not_found_handle; bash searched the sandbox's
 	// PATH already and did not find the name.
 	shell bool
@@ -36,7 +35,7 @@ var levelOrder = []spawnconf.Level{spawnconf.Off, spawnconf.Explicit, spawnconf.
 
 // TestRouteTable drives preload/route.c (fps_route_exec, through cgo) and
 // spawnconf.Route with one table: five levels times every column of
-// DESIGN.md's 级别 table (a bare name the sandbox has, one it lacks, an
+// README's What runs where table (a bare name the sandbox has, one it lacks, an
 // absolute path missing in the sandbox, bash's fallback, a shim), the
 // private-path rules, and the local and forward lists. Each row states the
 // expected answer; both implementations must give it, the same target,
@@ -49,12 +48,14 @@ func TestRouteTable(t *testing.T) {
 	if err := os.MkdirAll(shims, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	for _, n := range []string{"nvim", "sed", "sh"} {
+	for _, n := range []string{"nvim", "sed", "sh", "flatpark-spawn", "host-spawn"} {
 		if err := os.WriteFile(filepath.Join(shims, n), []byte("#!/bin/sh\n"), 0o755); err != nil {
 			t.Fatal(err)
 		}
 	}
-	hostHas := "cat:sh:sed:git:nvim:hostonly:apptool-not"
+	// The host has the command's own names too: their links in the shim
+	// directory still run as they are.
+	hostHas := "cat:sh:sed:git:nvim:hostonly:apptool-not:flatpark-spawn:host-spawn"
 	exact := "/usr/bin/fps-exact-" + missingName // forward names this path
 	missing := "/usr/bin/" + missingName
 	usrCat := filepath.Join(fs.usrBin, "cat")
@@ -80,7 +81,6 @@ func TestRouteTable(t *testing.T) {
 		{name: "nobody has it", argv: []string{"nosuch"}, search: true, want: "SSSSS"},
 		{name: "sandbox only", argv: []string{"apptool"}, search: true, want: "SSSSS"},
 		{name: "local beats forward and full", argv: []string{"sed", "x"}, search: true, want: "SSSSS"},
-		{name: "FLATPARK_SPAWN_LOCAL", argv: []string{"git"}, search: true, envLocal: "x:git", want: "SSSSS"},
 		{name: "not a command name", argv: []string{".."}, search: true, want: "SSSSS"},
 		{name: "nothing", file: "", argv: []string{""}, want: "SSSSS"},
 		// PATH candidates (Python's subprocess, bash): routed as the name
@@ -95,8 +95,6 @@ func TestRouteTable(t *testing.T) {
 			argv: []string{"/home/fps-nobody/.local/bin/git"}, want: "SSHHH", target: "="},
 		{name: "absolute, missing, basename local", file: "/home/fps-nobody/bin/sed",
 			argv: []string{"/home/fps-nobody/bin/sed"}, want: "SSSHH", target: "="},
-		{name: "absolute, named under forward, basename in FLATPARK_SPAWN_LOCAL", file: exact, argv: []string{exact},
-			envLocal: filepath.Base(exact), want: "SSSHH", target: "="},
 		{name: "absolute, exists in the sandbox", file: usrCat, argv: []string{usrCat, "/etc/os-release"}, want: "SSSSS"},
 		{name: "absolute, missing, sandbox-only location", file: "/app/bin/git", argv: []string{"/app/bin/git"}, want: "SSSSS"},
 		{name: "absolute, missing below a private /tmp", file: "/tmp/" + missingName, argv: []string{"/tmp/x"}, want: "SSSSS"},
@@ -109,12 +107,18 @@ func TestRouteTable(t *testing.T) {
 		{name: "shim, local", file: filepath.Join(shims, "sed"), argv: []string{"sed"}, want: "SSSSS"},
 		{name: "shim, sandbox has it", file: filepath.Join(shims, "sh"), argv: []string{"sh", "x"}, want: "SHHHH"},
 		{name: "shim, sandbox has it, private argument", file: filepath.Join(shims, "sh"), argv: []string{"sh", "/app/x"}, want: "SSSSS"},
+		// the command's own links (deploy.Sync makes them): never routed
+		{name: "flatpark-spawn's link by execvp's search", file: filepath.Join(shims, "flatpark-spawn"), argv: []string{"flatpark-spawn", "--version"}, want: "SSSSS"},
+		{name: "flatpark-spawn's link by its path", file: filepath.Join(shims, "flatpark-spawn"), argv: []string{filepath.Join(shims, "flatpark-spawn"), "check"}, want: "SSSSS"},
+		{name: "host-spawn's link", file: filepath.Join(shims, "host-spawn"), argv: []string{"host-spawn", "true"}, want: "SSSSS"},
+		{name: "flatpark-spawn by execvp, the host has it too", argv: []string{"flatpark-spawn", "check"}, search: true, want: "SSSSS"},
+		{name: "host-spawn by posix_spawnp", argv: []string{"host-spawn"}, search: true, want: "SSSSS"},
 		// bash's command_not_found_handle
 		{name: "bash fallback, not under forward", argv: []string{"hostonly"}, shell: true, want: "SSSHH"},
 		{name: "bash fallback, under forward", argv: []string{"git"}, shell: true, want: "SSHHH"},
 		{name: "bash fallback, private argument", argv: []string{"git", "/app/x"}, shell: true, want: "SSHHH"},
 		{name: "bash fallback, nobody has it", argv: []string{"nosuch"}, shell: true, want: "SSSSS"},
-		{name: "bash fallback, local", argv: []string{"hostonly"}, shell: true, envLocal: "hostonly", want: "SSSSS"},
+		{name: "bash fallback, local", argv: []string{"sed"}, shell: true, want: "SSSSS"},
 	}
 
 	hosts := map[string]bool{}
@@ -155,13 +159,13 @@ func TestRouteTable(t *testing.T) {
 			label := row.name + " @" + string(level)
 
 			facts := spawnconf.Facts{File: file, PathSearch: row.search, Path: path, ShimDir: shims,
-				EnvLocal: row.envLocal, TmpShared: row.tmp, HostHas: func(n string) bool { return hosts[n] }}
+				TmpShared: row.tmp, HostHas: func(n string) bool { return hosts[n] }}
 			if row.shell {
 				facts.SandboxHas = func(string) bool { return false }
 			}
 			g := spawnconf.Route(eff, row.argv, cwd, facts)
 
-			c := Ctx{Path: path, Local: row.envLocal, Cwd: cwd, TmpShared: row.tmp, HostHas: hostHas, ShimDir: shims, Policy: pol}
+			c := Ctx{Path: path, Cwd: cwd, TmpShared: row.tmp, HostHas: hostHas, ShimDir: shims, Policy: pol}
 			cr, ctarget, lookups := Route(c, file, row.argv, row.search)
 
 			if g.Where != want || g.Target != wantTarget {
@@ -195,6 +199,21 @@ func TestPolicyLevelMatchesGo(t *testing.T) {
 	}
 	if PolicyLevel("gen 1\nlevel listed") != LevelListed {
 		t.Error("no final newline")
+	}
+	// The format line: C and Go agree on which files they know; one they
+	// do not is level explicit.
+	if PolicyFormat() != proto.PolicyFormat {
+		t.Errorf("FPS_POLICY_FORMAT %q, proto.PolicyFormat %q", PolicyFormat(), proto.PolicyFormat)
+	}
+	for _, text := range []string{"gen 1\nlevel full\n", "format 1\nlevel full\n", "format 2\nlevel full\n",
+		"format 1x\nlevel full\n", "format x\nformat 1\nlevel full\n", "level full\nformat 2", "formats 2\nlevel full\n"} {
+		known := proto.ParsePolicy(text).KnownFormat()
+		if PolicyFormatKnown(text) != known {
+			t.Errorf("%q: C known %v, Go %v", text, PolicyFormatKnown(text), known)
+		}
+		if want := map[bool]int{true: LevelFull, false: LevelExplicit}[known]; PolicyLevel(text) != want {
+			t.Errorf("%q: C level %d, want %d", text, PolicyLevel(text), want)
+		}
 	}
 	if PolicyMax != proto.MaxPolicy {
 		t.Errorf("FPS_POLICY_MAX %d, proto.MaxPolicy %d", PolicyMax, proto.MaxPolicy)

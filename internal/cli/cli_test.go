@@ -8,7 +8,7 @@ import (
 func TestKindOf(t *testing.T) {
 	for argv0, want := range map[string]Kind{
 		"flatpark-spawn": Ours,
-		"/app/lib/flatpark-spawn/bin/flatpark-spawn": Ours,
+		"/home/me/.local/share/flatpak/flatpark-spawn/0.4.0/bin/flatpark-spawn": Ours,
 		"host-spawn":          Compat,
 		"/app/bin/host-spawn": Compat,
 		"host-spawn-x86_64":   Compat, // upstream matches the prefix

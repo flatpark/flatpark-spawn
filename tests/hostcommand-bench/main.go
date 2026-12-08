@@ -1,5 +1,8 @@
 // hostcommand-bench times HostCommand forwarding strategies (run on the host or in a sandbox with --talk-name=org.freedesktop.Flatpak).
-// Usage: go run ./tests/hostcommand-bench <direct|directenv|envpath|loginshell|selfexe> N [PATH] cmd args...
+// Usage: go run ./tests/hostcommand-bench <direct|directenv|envpath|loginshell|selfpath> N [PATH] cmd args...
+// selfpath runs this program on the host by its own path (as the agent is
+// run: the payload has the same path inside the sandbox and out); build it
+// to a path the host sees (go build -o ~/x ./tests/hostcommand-bench).
 package main
 
 import (
@@ -25,13 +28,9 @@ type runner struct {
 	events chan *dbus.Signal
 }
 
-func (r *runner) run(argv []string, env map[string]string, exe *os.File) (int, error) {
-	a := make([][]byte, 0, len(argv)+1)
+func (r *runner) run(argv []string, env map[string]string) (int, error) {
+	a := make([][]byte, 0, len(argv))
 	fds := map[uint32]dbus.UnixFD{0: 0, 1: 1, 2: 2}
-	if exe != nil {
-		fds[4] = dbus.UnixFD(exe.Fd())
-		a = append(a, nul("/proc/self/fd/4"))
-	}
 	for _, s := range argv {
 		a = append(a, nul(s))
 	}
@@ -70,17 +69,16 @@ func main() {
 		var err error
 		switch mode {
 		case "direct": // argv as-is, session-helper searches its own PATH
-			st, err = r.run(rest, nil, nil)
+			st, err = r.run(rest, nil)
 		case "directenv": // bare argv, PATH passed in envs
-			st, err = r.run(rest[1:], map[string]string{"PATH": rest[0]}, nil)
+			st, err = r.run(rest[1:], map[string]string{"PATH": rest[0]})
 		case "envpath": // /usr/bin/env with PATH passed in envs
-			st, err = r.run(append([]string{"/usr/bin/env"}, rest[1:]...), map[string]string{"PATH": rest[0]}, nil)
+			st, err = r.run(append([]string{"/usr/bin/env"}, rest[1:]...), map[string]string{"PATH": rest[0]})
 		case "loginshell":
-			st, err = r.run(append([]string{"/bin/sh", "-c", `PATH=$("$SHELL" -lic 'printf %s "$PATH"' 2>/dev/null) exec /usr/bin/env "$@"`, "x"}, rest...), nil, nil)
-		case "selfexe":
-			self, _ := os.Open("/proc/self/exe")
-			st, err = r.run([]string{"--host-noop"}, nil, self)
-			self.Close()
+			st, err = r.run(append([]string{"/bin/sh", "-c", `PATH=$("$SHELL" -lic 'printf %s "$PATH"' 2>/dev/null) exec /usr/bin/env "$@"`, "x"}, rest...), nil)
+		case "selfpath":
+			self, _ := os.Executable()
+			st, err = r.run([]string{self, "--host-noop"}, nil)
 		}
 		times = append(times, time.Since(t))
 		if i == 0 {

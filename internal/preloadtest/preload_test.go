@@ -18,9 +18,10 @@ import (
 	"time"
 )
 
-// world is a built library with its fixtures: mount stands in for
-// /app/lib/flatpark-spawn (mount/bin/flatpark-spawn is the fake command
-// below), lib is mount/lib/libflatpark-spawn.so, launch the fixture that
+// world is a built library with its fixtures: mount stands in for a
+// payload directory (mount/bin/flatpark-spawn is the fake command below,
+// which the library finds by its own path), lib is
+// mount/lib/libflatpark-spawn.so, launch the fixture that
 // starts a program through one exec entry point, shims a shim directory
 // and sbin a directory standing in for the sandbox's own /usr/bin.
 type world struct {
@@ -91,7 +92,7 @@ case $1 in
 --x-lookup)
 	[ -n "${FPS_TEST_LOG-}" ] && echo "lookup $2" >>"$FPS_TEST_LOG"
 	case $2 in
-	fps-hostonly|fps-both) exit 0 ;;
+	fps-hostonly|fps-both|flatpark-spawn|host-spawn) exit 0 ;;
 	# A command that hangs and does not give up itself (its pid first).
 	fps-hang) echo $$ >"$FPS_TEST_LOG.pid"; exec sleep 60 ;;
 	esac
@@ -138,7 +139,7 @@ func setup(t *testing.T) world {
 		if buildErr = copySources(src); buildErr != nil {
 			return
 		}
-		if buildErr = buildLib(cc, vars, w.mount, src, gen, w.lib); buildErr != nil {
+		if buildErr = buildLib(cc, vars, src, gen, w.lib); buildErr != nil {
 			return
 		}
 		if buildErr = run(dir, cc, "-O2", "-pthread", "-o", w.launch, filepath.Join(src, "launch.c")); buildErr != nil {
@@ -149,7 +150,9 @@ func setup(t *testing.T) world {
 		}
 		// Shims point at the command, as --x-shims makes them. fps-both
 		// also exists in the "sandbox" (sbin).
-		for _, n := range []string{"fps-hostonly", "fps-both"} {
+		// flatpark-spawn and host-spawn: the command's own links, as
+		// deploy.Sync puts them in every shim directory.
+		for _, n := range []string{"fps-hostonly", "fps-both", "flatpark-spawn", "host-spawn"} {
 			if buildErr = os.Symlink(w.helper, filepath.Join(w.shims, n)); buildErr != nil {
 				return
 			}
@@ -167,15 +170,14 @@ func setup(t *testing.T) world {
 	return built
 }
 
-// buildLib generates names.h into gen with the mount point mount (where
-// the library finds the command) and builds the library from src into
-// lib, with the Makefile's flags.
-func buildLib(cc string, vars map[string]string, mount, src, gen, lib string) error {
+// buildLib generates names.h into gen and builds the library from src
+// into lib, with the Makefile's flags. The library finds the command by
+// its own path: lib's directory's sibling bin/.
+func buildLib(cc string, vars map[string]string, src, gen, lib string) error {
 	env := os.Environ()
 	for k, v := range vars {
 		env = append(env, k+"="+v)
 	}
-	env = append(env, "MOUNT="+mount)
 	cmd := exec.Command("sh", filepath.Join(repo, "scripts", "gen-names.sh"), "c")
 	cmd.Env = env
 	h, err := cmd.Output()
@@ -230,13 +232,13 @@ func policyDir(t *testing.T, text string) string {
 }
 
 // TestPolicyLevels: the library decides by the policy file's level and
-// lists (DESIGN.md, 级别): at explicit and off, and without a policy file,
+// lists (README, Levels): at explicit and off, and without a policy file,
 // it routes nothing (a shim aside); listed only what forward names;
 // fallback the sandbox's own command first.
 func TestPolicyLevels(t *testing.T) {
 	w := setup(t)
-	// Without the shim directory: a name not routed would find the shim
-	// (and the shim mode decide), which TestShims covers.
+	// Without the shim directory in PATH: a name not routed would find
+	// the shim (and the shim mode decide), which TestShims covers.
 	path := w.sbin + ":/usr/bin:/bin"
 	const enoent = "ENOENT"
 	for _, tc := range []struct {
@@ -268,7 +270,13 @@ func TestPolicyLevels(t *testing.T) {
 		{"a long policy, not under forward", "level listed\n" + strings.Repeat("forward fps-other\n", 300),
 			"spawnp", "fps-hostonly", nil, enoent},
 	} {
-		env := w.env(path, "FLATPARK_SPAWN_SHIMS="+w.shims)
+		// The shim directory only for the cases that name a shim by its
+		// path: the constructor puts an existing one first in PATH.
+		shims := filepath.Join(w.dir, "no-shims")
+		if strings.HasPrefix(tc.prog, w.shims+"/") {
+			shims = w.shims
+		}
+		env := w.env(path, "FLATPARK_SPAWN_SHIMS="+shims)
 		env[len(env)-2] = "FLATPARK_SPAWN_CACHE=" + policyDir(t, tc.policy)
 		out, errs, code := w.start(t, env, tc.mode, append([]string{tc.prog}, tc.args...)...)
 		if tc.want == enoent {
@@ -310,12 +318,181 @@ func TestPolicyReread(t *testing.T) {
 	}
 }
 
+// TestShimDirCommandNames: the links flatpark-spawn and host-spawn in the
+// shim directory are run as they are, also where the host has those
+// names: the command's command line, never forwarded as a shim.
+func TestShimDirCommandNames(t *testing.T) {
+	w := setup(t)
+	env := w.env(w.shims+":"+w.sbin+":/usr/bin:/bin", "FLATPARK_SPAWN_SHIMS="+w.shims)
+	for _, mode := range []string{"execvp", "spawnp"} {
+		// The fake command, run as flatpark-spawn with --version, exits 2
+		// without a word; forwarded it would print "host: ...".
+		out, errs, code := w.start(t, env, mode, "flatpark-spawn", "--version")
+		if out != "" || code != 2 {
+			t.Errorf("%s flatpark-spawn: exit %d %q (stderr %q), want the link run as it is (exit 2, no output)", mode, code, out, errs)
+		}
+		out, errs, code = w.start(t, env, mode, "host-spawn", "true")
+		if out != "shim: host-spawn true\n" || code != 0 {
+			t.Errorf("%s host-spawn: exit %d %q (stderr %q), want the link run as it is", mode, code, out, errs)
+		}
+	}
+}
+
+// constructorEnv runs env(1) with the library preloaded and env, and
+// returns the environment it printed (what the constructor left).
+func (w world) constructorEnv(t *testing.T, env []string) map[string]string {
+	t.Helper()
+	cmd := exec.Command("/usr/bin/env")
+	cmd.Env = append([]string{"LD_PRELOAD=" + w.lib}, env...)
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := map[string]string{}
+	for _, l := range strings.Split(strings.TrimSuffix(string(out), "\n"), "\n") {
+		if k, v, ok := strings.Cut(l, "="); ok {
+			m[k] = v
+		}
+	}
+	return m
+}
+
+// TestConstructor: what the constructor sets up (README, Shims and
+// Shells): the shim directory first in PATH, the automatic shims by
+// level, <payload>/share in XDG_DATA_DIRS,
+// bash's handler naming the command by the library's own path; only with
+// FLATPARK_SPAWN_ENABLE=1, and each only once.
+func TestConstructor(t *testing.T) {
+	w := setup(t)
+	const bashFunc = "BASH_FUNC_command_not_found_handle%%"
+	share := w.mount + "/share"
+	handler := "() { " + w.helper + ` --x-shell "${0##*/}" "$@"; }`
+	cache := func(level string) string {
+		dir := policyDir(t, "gen 1\nlevel "+level+"\n")
+		if err := os.Mkdir(filepath.Join(dir, "auto-"+filepath.Base(w.mount)), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		return dir
+	}
+	auto := func(dir string) string { return filepath.Join(dir, "auto-"+filepath.Base(w.mount)) }
+	full, fallback, listed := cache("full"), cache("fallback"), cache("listed")
+	for _, tc := range []struct {
+		name string
+		env  []string
+		want map[string]string // "" for absent
+	}{
+		{"enabled", []string{"FLATPARK_SPAWN_ENABLE=1", "PATH=/usr/bin:/bin", "FLATPARK_SPAWN_SHIMS=" + w.shims, "XDG_DATA_DIRS=/app/share:/usr/share"},
+			map[string]string{"PATH": w.shims + ":/usr/bin:/bin", "XDG_DATA_DIRS": "/app/share:/usr/share:" + share, bashFunc: handler}},
+		{"already done (a child)", []string{"FLATPARK_SPAWN_ENABLE=1", "PATH=/x:" + w.shims + ":/bin", "FLATPARK_SPAWN_SHIMS=" + w.shims,
+			"XDG_DATA_DIRS=" + share + ":/usr/share", bashFunc + "=() { mine; }"},
+			map[string]string{"PATH": "/x:" + w.shims + ":/bin", "XDG_DATA_DIRS": share + ":/usr/share", bashFunc: "() { mine; }"}},
+		{"no shim directory on disk, no XDG_DATA_DIRS", []string{"FLATPARK_SPAWN_ENABLE=1", "PATH=/bin", "FLATPARK_SPAWN_SHIMS=" + w.dir + "/none"},
+			map[string]string{"PATH": "/bin", "XDG_DATA_DIRS": "/usr/local/share:/usr/share:" + share, bashFunc: handler}},
+		{"not enabled", []string{"PATH=/bin", "FLATPARK_SPAWN_SHIMS=" + w.shims, "XDG_DATA_DIRS=/usr/share"},
+			map[string]string{"PATH": "/bin", "XDG_DATA_DIRS": "/usr/share", bashFunc: ""}},
+		{"full: automatic shims last, the app's shims first", []string{"FLATPARK_SPAWN_ENABLE=1", "PATH=/usr/bin", "FLATPARK_SPAWN_SHIMS=" + w.shims,
+			"FLATPARK_SPAWN_CACHE=" + full},
+			map[string]string{"PATH": w.shims + ":/usr/bin:" + auto(full)}},
+		{"full, no shim directory: automatic shims last", []string{"FLATPARK_SPAWN_ENABLE=1", "PATH=/usr/bin", "FLATPARK_SPAWN_CACHE=" + full},
+			map[string]string{"PATH": "/usr/bin:" + auto(full)}},
+		{"fallback: automatic shims last", []string{"FLATPARK_SPAWN_ENABLE=1", "PATH=/usr/bin:/bin", "FLATPARK_SPAWN_SHIMS=" + w.shims,
+			"FLATPARK_SPAWN_CACHE=" + fallback},
+			map[string]string{"PATH": w.shims + ":/usr/bin:/bin:" + auto(fallback)}},
+		{"listed: no automatic shims", []string{"FLATPARK_SPAWN_ENABLE=1", "PATH=/usr/bin", "FLATPARK_SPAWN_CACHE=" + listed},
+			map[string]string{"PATH": "/usr/bin"}},
+		{"fallback, already in PATH", []string{"FLATPARK_SPAWN_ENABLE=1", "PATH=" + auto(fallback) + ":/usr/bin", "FLATPARK_SPAWN_CACHE=" + fallback},
+			map[string]string{"PATH": auto(fallback) + ":/usr/bin"}},
+		{"below a shim's local fallback: no shims back in PATH", []string{"FLATPARK_SPAWN_ENABLE=1", "PATH=/usr/bin", "FLATPARK_SPAWN_SHIMS=" + w.shims,
+			"FLATPARK_SPAWN_CACHE=" + full, "FLATPARK_SPAWN_SHIM_DEPTH=1", "XDG_DATA_DIRS=/usr/share"},
+			map[string]string{"PATH": "/usr/bin", "XDG_DATA_DIRS": "/usr/share:" + share}},
+	} {
+		got := w.constructorEnv(t, tc.env)
+		for k, want := range tc.want {
+			if got[k] != want {
+				t.Errorf("%s: %s=%q, want %q", tc.name, k, got[k], want)
+			}
+		}
+	}
+}
+
+// TestConstructorBash: bash builds its variables from main's environment
+// array, not from environ: the constructor's changes reach it (and what it
+// runs) only through update_original.
+func TestConstructorBash(t *testing.T) {
+	w := setup(t)
+	bash, err := exec.LookPath("bash")
+	if err != nil {
+		t.Skip("no bash")
+	}
+	dir := policyDir(t, "gen 1\nlevel full\n")
+	auto := filepath.Join(dir, "auto-"+filepath.Base(w.mount))
+	if err := os.Mkdir(auto, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(bash, "-c", `echo "$PATH|$XDG_DATA_DIRS"; /usr/bin/env | grep ^PATH=`)
+	cmd.Env = []string{"LD_PRELOAD=" + w.lib, "FLATPARK_SPAWN_ENABLE=1", "FLATPARK_SPAWN_SHIMS=" + w.shims,
+		"FLATPARK_SPAWN_CACHE=" + dir, "PATH=/usr/bin:/bin", "XDG_DATA_DIRS=/usr/share"}
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := w.shims + ":/usr/bin:/bin:" + auto
+	want := path + "|/usr/share:" + w.mount + "/share\nPATH=" + path + "\n"
+	if string(out) != want {
+		t.Errorf("bash sees\n%s\nwant\n%s", out, want)
+	}
+}
+
+// TestRelocated: the library finds the command next to wherever it was
+// loaded from: a copy in another payload directory forwards to that
+// payload's command.
+func TestRelocated(t *testing.T) {
+	w := setup(t)
+	other := filepath.Join(t.TempDir(), "0.9.9")
+	for _, d := range []string{"lib", "bin"} {
+		if err := os.MkdirAll(filepath.Join(other, d), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	lib, err := os.ReadFile(w.lib)
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherLib := filepath.Join(other, "lib", filepath.Base(w.lib))
+	if err := os.WriteFile(otherLib, lib, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	fake := strings.Replace(fakeHost, `echo "host: $t argc=$#"`, `echo "relocated: $t argc=$#"`, 1)
+	if err := os.WriteFile(filepath.Join(other, "bin", "flatpark-spawn"), []byte(fake), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	env := w.env("/usr/bin:/bin")
+	env[3] = "LD_PRELOAD=" + otherLib
+	out, errs, code := w.start(t, env, "spawnp", "fps-hostonly")
+	if out != "relocated: fps-hostonly argc=0\n" || code != 0 {
+		t.Errorf("got exit %d %q (stderr %q)", code, out, errs)
+	}
+	// A payload path too long for the library's buffer: nothing routed.
+	long := filepath.Join(t.TempDir(), strings.Repeat("x", 250), strings.Repeat("y", 250), strings.Repeat("z", 250), strings.Repeat("w", 250))
+	if err := os.MkdirAll(filepath.Join(long, "lib"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	longLib := filepath.Join(long, "lib", filepath.Base(w.lib))
+	if err := os.WriteFile(longLib, lib, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	env[3] = "LD_PRELOAD=" + longLib
+	out, errs, code = w.start(t, env, "spawnp", "fps-hostonly")
+	if code != 111 || out != "" || !strings.Contains(errs, "No such file or directory") {
+		t.Errorf("too long: exit %d %q %q, want ENOENT", code, out, errs)
+	}
+}
+
 // TestNoBssOnlyPages: the library's zero-initialised data fits in the page
 // its initialised data ends in. A page of .bss alone makes the dynamic
 // loader map an anonymous region in every process the library is loaded in
 // (one more mmap, and its teardown at exit): with a 16 KiB static policy
-// copy that measured 10-20 us more per exec inside the sandbox (DESIGN.md,
-// 性能; .pi-task REPORT, 性能 A/B).
+// copy that measured 10-20 us more per exec inside the sandbox.
 func TestNoBssOnlyPages(t *testing.T) {
 	w := setup(t)
 	f, err := elf.Open(w.lib)
@@ -401,6 +578,12 @@ func TestShims(t *testing.T) {
 	path := w.shims + ":" + w.sbin + ":/usr/bin:/bin"
 	env := w.env(path, "FLATPARK_SPAWN_SHIMS="+w.shims)
 	shim := filepath.Join(w.shims, "fps-hostonly")
+	localEnv := append([]string(nil), env...)
+	for k, e := range localEnv {
+		if strings.HasPrefix(e, "FLATPARK_SPAWN_CACHE=") {
+			localEnv[k] = "FLATPARK_SPAWN_CACHE=" + policyDir(t, "gen 1\nlevel full\nlocal fps-hostonly\n")
+		}
+	}
 	for _, tc := range []struct {
 		name  string
 		env   []string
@@ -416,7 +599,7 @@ func TestShims(t *testing.T) {
 			[]string{"fps-hostonly", "/app/x"}, "host: fps-hostonly argc=1"},
 		{"private argument, the sandbox has it: local, through the shim", env, "execvp",
 			[]string{"fps-both", "/app/x"}, "shim: fps-both /app/x"},
-		{"FLATPARK_SPAWN_LOCAL: local, through the shim", append(env[:len(env):len(env)], "FLATPARK_SPAWN_LOCAL=fps-hostonly"),
+		{"the policy's local: local, through the shim", localEnv,
 			"execvp", []string{"fps-hostonly"}, "shim: fps-hostonly "},
 		{"without FLATPARK_SPAWN_SHIMS a shim is an ordinary file", w.env(path), "execve", []string{shim, "x"}, "shim: fps-hostonly x"},
 	} {
@@ -428,7 +611,7 @@ func TestShims(t *testing.T) {
 }
 
 // TestNoHeapOrStdioImports guards the async-signal-safety of the exec path
-// (DESIGN.md): the library must not import the allocator, stdio, getenv or
+// (README, The exec path): the library must not import the allocator, stdio, getenv or
 // the file actions that copy paths. What is left and not async-signal-safe
 // is listed with where it runs.
 func TestNoHeapOrStdioImports(t *testing.T) {
@@ -448,6 +631,8 @@ func TestNoHeapOrStdioImports(t *testing.T) {
 	allowed := map[string]string{
 		"dlsym":                            "constructor (resolve); afterwards only when a pointer is still NULL",
 		"setenv":                           "constructor only",
+		"dladdr":                           "constructor only (find_helper: the library's own path)",
+		"realpath":                         "constructor only, for a relative LD_PRELOAD entry",
 		"__register_atfork":                "constructor only (pthread_atfork: the scratch block's claim after fork)",
 		"posix_spawn_file_actions_init":    "socket delegation, not on the exec path",
 		"posix_spawn_file_actions_adddup2": "socket delegation, not on the exec path",
@@ -526,7 +711,7 @@ func TestSmallStacks(t *testing.T) {
 // call chain added up, as gcc's -fstack-usage counts them (return address
 // included). What libc's functions take below that (stat, posix_spawn's
 // parent side) is not in it; TestSmallStacks runs the whole on a 16 KiB
-// sigaltstack, kernel signal frame included. DESIGN.md, exec 路径的栈.
+// sigaltstack, kernel signal frame included. README, The exec path.
 const stackLimit = 2048
 
 // ciNode is a function in gcc's -fcallgraph-info output.
@@ -653,10 +838,27 @@ func TestStackBound(t *testing.T) {
 		state[title], depth[title], next[title] = done, n.bytes+best, via
 		return n.bytes + best
 	}
+	// The constructor and what only it calls run once per process, on
+	// the main thread's stack, before main: bounded by constructorLimit
+	// instead, and never reached from a hook.
+	ctorOnly := func(title string) bool {
+		return constructorOnly[strings.SplitN(nodes[title].name, ".", 2)[0]]
+	}
 	worst, from := 0, ""
 	for title, n := range nodes {
 		if !n.defined {
 			continue
+		}
+		if ctorOnly(title) {
+			if d := visit(title); d > constructorLimit {
+				t.Errorf("the constructor's %s may use %d bytes of stack, more than %d", n.name, d, constructorLimit)
+			}
+			continue
+		}
+		for _, to := range edges[title] {
+			if m := nodes[to]; m != nil && m.defined && ctorOnly(to) {
+				t.Errorf("%s calls %s, which is meant for the constructor only", n.name, m.name)
+			}
 		}
 		if d := visit(title); d > worst {
 			worst, from = d, title
@@ -675,6 +877,17 @@ func TestStackBound(t *testing.T) {
 	}
 }
 
+// constructorOnly are the functions only the constructor calls (TestStackBound).
+var constructorOnly = map[string]bool{
+	"init": true, "find_helper": true, "set_up_environment": true, "set_joined": true,
+	"constructor_level": true, "auto_dir": true, "shell_word": true, "list_has": true, "is_dir": true,
+	"update_original": true,
+}
+
+// constructorLimit bounds the constructor's stack: the main thread's, at
+// process start (8 MiB by default; 64 KiB leaves room for any ulimit -s).
+const constructorLimit = 64 << 10
+
 var (
 	realOnce sync.Once
 	realLib  string
@@ -682,8 +895,8 @@ var (
 	realErr  error
 )
 
-// realCommand: the library built to find the real flatpark-spawn command
-// (go build ./cmd/flatpark-spawn) at its mount point.
+// realCommand: the library next to the real flatpark-spawn command
+// (go build ./cmd/flatpark-spawn), in a payload directory of their own.
 func realCommand(t *testing.T, w world) (lib, bin string) {
 	t.Helper()
 	cc, err := exec.LookPath("cc")
@@ -706,7 +919,7 @@ func realCommand(t *testing.T, w world) (lib, bin string) {
 			realErr = fmt.Errorf("go build: %v\n%s", err, out)
 			return
 		}
-		realErr = buildLib(cc, vars, mount, filepath.Join(w.dir, "src"), filepath.Join(w.dir, "real-gen"), realLib)
+		realErr = buildLib(cc, vars, filepath.Join(w.dir, "src"), filepath.Join(w.dir, "real-gen"), realLib)
 	})
 	if realErr != nil {
 		t.Fatal(realErr)
@@ -812,7 +1025,7 @@ func TestHostDoesNotAnswer(t *testing.T) {
 // TestNoLookupInSignalHandler: in a signal handler a name is not looked up
 // on the host (posix_spawn and a wait of seconds have no place there): it
 // runs as if the host did not answer. A vfork child does look it up
-// (Python's subprocess execs there). DESIGN.md, 信号处理函数与 vfork 子进程.
+// (Python's subprocess execs there). README, The exec path.
 func TestNoLookupInSignalHandler(t *testing.T) {
 	w := setup(t)
 	log := filepath.Join(t.TempDir(), "log")
@@ -903,8 +1116,18 @@ func TestPolicyRefresh(t *testing.T) {
 			refresh + time.Second, []string{"vfork", "fps-hostonly"}, enoent, false},
 		{"the host does not answer: as it was", "level listed\n", "",
 			refresh + time.Second, []string{"execvp", "fps-hostonly"}, enoent, true},
+		// Another version's format: no policy (explicit, its level not
+		// read), refreshed at any level; this version's answer then routes.
+		{"a format this version does not know: refreshed, then routed", "format 9\nlevel full\n", "format 1\nlevel fallback\n",
+			refresh + time.Second, []string{"execvp", "fps-hostonly"}, host, true},
+		{"a format this version does not know, the host does not answer: explicit", "format 9\nlevel full\n", "",
+			refresh + time.Second, []string{"spawnp", "fps-both"}, "local: fps-both \n", true},
 	} {
-		dir := policyDir(t, "gen 1\n"+tc.policy)
+		text := "gen 1\n" + tc.policy
+		if strings.HasPrefix(tc.policy, "format ") {
+			text = tc.policy[:strings.IndexByte(tc.policy, '\n')+1] + "gen 1\n" + tc.policy[strings.IndexByte(tc.policy, '\n')+1:]
+		}
+		dir := policyDir(t, text)
 		old := time.Now().Add(-tc.age)
 		if err := os.Chtimes(filepath.Join(dir, "policy"), old, old); err != nil {
 			t.Fatal(err)

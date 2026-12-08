@@ -15,8 +15,8 @@ type Effective struct {
 	// (when it has them). Empty at Explicit and Off; without the entries
 	// Local names (local wins).
 	Forward []string
-	// Local: names that always stay in the sandbox. The sandbox adds
-	// FLATPARK_SPAWN_LOCAL, which the agent does not see.
+	// Local: names that always stay in the sandbox (the only local list:
+	// 0.4's cleanup took out the environment variable).
 	Local []string
 	// Shims: the names the app gets shims for. Empty at Off.
 	Shims []string

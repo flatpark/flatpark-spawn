@@ -14,7 +14,7 @@ import (
 
 // Edit changes config.yaml the way a user would by hand: in place, keeping
 // the comments, the order of the keys and the layout of everything it does
-// not change, for `flatpark-spawn set` and the FlatPark manager.
+// not change, for `flatpark-spawn set` and Parkland.
 //
 // The operations: set or clear default: (SetLevel, ClearLevel with app
 // ""), set or clear apps.<id>.level (clearing: the app follows default:
@@ -302,7 +302,7 @@ func writeAtomic(file string, data []byte, stamp string) error {
 	if err != nil {
 		return err
 	}
-	// Someone else (an editor, the manager, another set) may have written
+	// Someone else (an editor, Parkland, another set) may have written
 	// it meanwhile: theirs wins. The window left is the rename itself.
 	cur, exists, err := readFile(file)
 	if err != nil {

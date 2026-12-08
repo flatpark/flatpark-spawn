@@ -2,7 +2,9 @@ package agent
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -269,9 +271,9 @@ func TestExecEnv(t *testing.T) {
 // The agent runs here as a child process with the control socket on fd 3,
 // exactly as HostCommand sets it up on the host.
 //
-// No test may read the real ~/.config/flatpark-spawn/config.yaml or write
-// below the real ~/.local/state: before anything runs, FLATPARK_SPAWN_CONFIG,
-// FLATPARK_SPAWN_STATE, XDG_CONFIG_HOME and XDG_STATE_HOME point into a
+// No test may read or write the real ROOT (~/.local/share/flatpak/
+// flatpark-spawn) or the 0.3 config.yaml: before anything runs,
+// FLATPARK_SPAWN_ROOT, XDG_DATA_HOME and XDG_CONFIG_HOME point into a
 // temporary directory, for this process and every agent it starts.
 func TestMain(m *testing.M) {
 	if os.Getenv("FPS_TEST_AGENT") == "1" {
@@ -282,9 +284,8 @@ func TestMain(m *testing.M) {
 		panic(err)
 	}
 	os.Setenv("XDG_CONFIG_HOME", dir)
-	os.Setenv("XDG_STATE_HOME", filepath.Join(dir, "xdg-state"))
-	os.Setenv(names.Env("CONFIG"), filepath.Join(dir, "none", "config.yaml"))
-	os.Setenv(names.Env("STATE"), filepath.Join(dir, "state"))
+	os.Setenv("XDG_DATA_HOME", filepath.Join(dir, "xdg-data"))
+	os.Setenv(names.Env("ROOT"), filepath.Join(dir, "root"))
 	code := m.Run()
 	os.RemoveAll(dir)
 	os.Exit(code)
@@ -295,6 +296,9 @@ type agentResult struct {
 	status int
 	stdout string
 	stderr string
+	// policy is the app's policy file as the agent left it
+	// (ROOT/apps/<app>/policy), when the run had a ROOT and an app.
+	policy string
 }
 
 // agentRun describes one agent run.
@@ -310,8 +314,10 @@ type agentRun struct {
 	runtime   string            // XDG_RUNTIME_DIR; default a temporary one
 	overlay   map[string]string // the caller's environment
 	ctty      *os.File          // passed as CttyFD (fd 5) when set
-	config    string            // passed as ConfigArg when set
-	flags     []string          // more agent flags (AppArg, ViaArg, StateArg)
+	config    string            // the configuration file, ROOT/config.yaml (a link to it)
+	root      string            // ROOT (RootArg); a temporary one when config is set
+	flags     []string          // more agent flags (AppArg, ViaArg)
+	noAppDir  bool              // do not make ROOT/apps/<app> (the app is not switched on)
 }
 
 func runAgent(t *testing.T, path string, args ...string) agentResult {
@@ -348,15 +354,44 @@ func runAgentWith(t *testing.T, r agentRun) agentResult {
 	ours := os.NewFile(uintptr(pair[0]), "ours")
 	theirs := os.NewFile(uintptr(pair[1]), "theirs")
 	defer ours.Close()
-	self, err := os.Open("/proc/self/exe")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer self.Close()
-
 	args := r.args
-	if r.config != "" {
-		args = append([]string{args[0], ConfigArg + r.config}, args[1:]...)
+	if r.config != "" && r.root == "" {
+		// A file named config.yaml is ROOT/config.yaml of its directory.
+		r.root = filepath.Dir(r.config)
+		if filepath.Base(r.config) != spawnconf.FileName {
+			r.root = t.TempDir()
+		}
+	}
+	if link := filepath.Join(r.root, spawnconf.FileName); r.config != "" && link != r.config {
+		// ROOT/config.yaml is the test's file (a link to it); a ROOT
+		// that is no directory gets no configuration.
+		if _, err := os.Lstat(r.root); errors.Is(err, fs.ErrNotExist) {
+			if err := os.MkdirAll(r.root, 0o700); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if st, err := os.Stat(r.root); err == nil && st.IsDir() {
+			os.Remove(link)
+			if err := os.Symlink(r.config, link); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	// The app's directory below ROOT, as deploy makes it when the app is
+	// switched on: the agent writes the app's policy file there.
+	appDir := ""
+	for _, f := range r.flags {
+		if id, ok := strings.CutPrefix(f, AppArg); ok && id != "" && r.root != "" && !r.noAppDir {
+			appDir = filepath.Join(r.root, names.AppsDir, id)
+			if st, err := os.Stat(r.root); err == nil && st.IsDir() {
+				if err := os.MkdirAll(appDir, 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+	}
+	if r.root != "" {
+		args = append([]string{args[0], RootArg + r.root}, args[1:]...)
 	}
 	if len(r.flags) > 0 {
 		args = append(append([]string{args[0]}, r.flags...), args[1:]...)
@@ -367,9 +402,15 @@ func runAgentWith(t *testing.T, r agentRun) agentResult {
 	if r.home != "" {
 		cmd.Env = append(cmd.Env, "HOME="+r.home)
 	}
-	cmd.ExtraFiles = []*os.File{theirs, self} // fds 3 and 4
+	cmd.ExtraFiles = []*os.File{theirs} // fd 3
 	if r.ctty != nil {
-		cmd.ExtraFiles = append(cmd.ExtraFiles, r.ctty) // fd 5
+		// fd 5: fd 4 (0.3's executable) is no longer passed; a placeholder.
+		null, err := os.Open(os.DevNull)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer null.Close()
+		cmd.ExtraFiles = append(cmd.ExtraFiles, null, r.ctty)
 	}
 	// As under HostCommand: a session of its own, no controlling terminal
 	// inherited from whoever runs the tests.
@@ -395,7 +436,12 @@ func runAgentWith(t *testing.T, r agentRun) agentResult {
 	} else {
 		t.Logf("no reply: %v", recvErr)
 	}
-	return agentResult{reply: rep, status: ws.ExitStatus(), stdout: out.String(), stderr: errb.String()}
+	res := agentResult{reply: rep, status: ws.ExitStatus(), stdout: out.String(), stderr: errb.String()}
+	if appDir != "" {
+		b, _ := os.ReadFile(filepath.Join(appDir, names.CachePolicy))
+		res.policy = string(b)
+	}
+	return res
 }
 
 func TestAgentTellsNotFoundFromExit127(t *testing.T) {
@@ -632,14 +678,15 @@ func TestAgentConfig(t *testing.T) {
 	}
 	run := func(args ...string) agentResult {
 		t.Helper()
-		return runAgentWith(t, agentRun{args: args, loginPath: login + ":" + excl, seedCwd: cwd, config: cfg})
+		return runAgentWith(t, agentRun{args: args, loginPath: login + ":" + excl, seedCwd: cwd, config: cfg,
+			flags: []string{AppArg + testApp}})
 	}
 
 	// No file: 0.1, the login PATH unchanged; the generation carries the
 	// (default) policy's.
 	noFile := run(ModeExec, cwd, "in-login", "in-login")
 	if noFile.stdout != "login "+login+":"+excl+"\n" || !strings.HasPrefix(noFile.reply.Gen, Generation(login+":"+excl)+".") ||
-		proto.ParsePolicy(noFile.reply.Policy).Level != "fallback" {
+		proto.ParsePolicy(noFile.policy).Level != "fallback" {
 		t.Fatalf("without a file: %+v", noFile)
 	}
 
@@ -699,14 +746,14 @@ func TestAgentShimsAndCheck(t *testing.T) {
 		}
 		return rep
 	}
-	if r := report(ModeProbe); r.Exists || len(r.Shims) != 0 || r.Level != spawnconf.Fallback {
+	if r := report(ModeCheck); r.Exists || len(r.Shims) != 0 || r.Level != spawnconf.Fallback {
 		t.Fatalf("no file: %+v", r)
 	}
 	missing := filepath.Join(extra, "gone")
 	if err := os.WriteFile(cfg, []byte("include_path: ["+missing+"]\nshims: [nvim, rg, nvim]\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	r := report(ModeProbe)
+	r := report(ModeCheck)
 	if len(r.Shims) != 2 || r.Shims[0].Path != filepath.Join(login, "nvim") || r.Shims[1].Path != "" ||
 		strings.Join(r.Shims[1].Checked, ":") != login+":"+missing {
 		t.Fatalf("shims: %+v", r.Shims)
@@ -718,7 +765,7 @@ func TestAgentShimsAndCheck(t *testing.T) {
 	if err := os.WriteFile(cfg, []byte("shims:\n  - nvim\n  - a/b\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if e := report(ModeProbe); len(e.Errors) != 1 || !strings.HasPrefix(e.Errors[0], cfg+":3: ") || len(e.Shims) != 0 {
+	if e := report(ModeCheck); len(e.Errors) != 1 || !strings.HasPrefix(e.Errors[0], cfg+":3: ") || len(e.Shims) != 0 {
 		t.Fatalf("errors: %+v", e)
 	}
 }

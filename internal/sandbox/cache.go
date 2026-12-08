@@ -47,9 +47,10 @@ const MaxDirs = 256
 //	                           there empties <dir>/d
 //
 // <key> is agent.Key of the physical working directory (getcwd), the same
-// value preload/route.c computes. <dir> is $XDG_RUNTIME_DIR/app/$FLATPAK_ID/
-// flatpark-spawn, set by enable.sh as FLATPARK_SPAWN_CACHE. Without it
-// nothing is cached and every unknown name is looked up.
+// value preload/route.c computes. <dir> is ROOT/apps/<app-id>, which the
+// app's override names as FLATPARK_SPAWN_CACHE and exposes to that app
+// alone, writable (deploy). Without it nothing is cached and every unknown
+// name is looked up.
 type Cache struct {
 	Dir string
 	Cwd string
@@ -90,11 +91,10 @@ func (c Cache) NoneDir() string { return filepath.Join(c.CwdDir(), names.CacheNo
 func (c Cache) Record(name string, onHost bool, gen string) { c.record(name, onHost, gen, "") }
 
 // RecordReply stores an agent reply about name ("": a reply about no
-// name, only its policy). Denied is "the host has no such command".
+// name). Denied is "the host has no such command". The agent has written
+// the app's policy before it answered (a new generation emptied the cache
+// then), so this answer's entry is made under the policy in force.
 func (c Cache) RecordReply(name string, r proto.Reply) {
-	// The policy first: a new generation empties the cache, and this
-	// answer's entry must survive that.
-	c.StorePolicy(r.Policy)
 	if name == "" {
 		return
 	}

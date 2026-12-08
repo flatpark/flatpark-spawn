@@ -1,7 +1,12 @@
-/* libflatpark-spawn.so: loaded with LD_PRELOAD by the consumer's wrapper
- * (enable.sh) only after the app was found to hold
- * --talk-name=org.freedesktop.Flatpak; without that nothing loads it.
+/* libflatpark-spawn.so: loaded with LD_PRELOAD, which the user-level
+ * override that switches flatpark-spawn on for an app sets (deploy.Entries,
+ * written by Parkland, rpak or `flatpark-spawn enable`) together with
+ * FLATPARK_SPAWN_ENABLE=1; without that variable it does nothing.
  *
+ * - It finds its payload by its own path (dladdr, in the constructor):
+ *   <payload>/lib/libflatpark-spawn.so, the command <payload>/bin/
+ *   flatpark-spawn. The constructor also puts the app's shim directories
+ *   into PATH and <payload>/share into XDG_DATA_DIRS (set_up_environment).
  * - exec family and posix_spawn family: route.c decides, by the app's
  *   level and lists from the policy file (load_policy); a host exec
  *   becomes an exec of the flatpark-spawn command, which runs it through
@@ -18,6 +23,7 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
@@ -135,7 +141,7 @@ static NOINLINE void say(const char *const parts[], size_t n) {
  * crash handler (Crashpad, Breakpad) calls it on a sigaltstack of
  * SIGSTKSZ-16 KiB; a thread may have 32 KiB. So no hook keeps more than a
  * few hundred bytes on the stack: the whole call chain stays under the
- * bound internal/preloadtest's TestStackBound checks (DESIGN.md, exec 路径的栈).
+ * bound internal/preloadtest's TestStackBound checks (README, The exec path).
  * What is larger lives in anonymous memory (mmap: a system call, no
  * allocator state):
  *   - one scratch block per decision (struct scratch): the policy text,
@@ -276,7 +282,7 @@ static size_t count(char *const v[]) {
  * when the caller has no GOMAXPROCS of its own, together with a marker by
  * which the command removes it again before anything reaches the host or a
  * local fallback. A local exec gets its envp exactly as the caller passed
- * it (DESIGN.md, 否决的做法: 补回 preload). */
+ * it (README, Decided against). */
 struct env_plan {
     size_t n; /* entries in src */
     int gomax;
@@ -301,17 +307,244 @@ static char *const *build_env(char *const src[], const struct env_plan *p, char 
     return out;
 }
 
-/* bash runs command_not_found_handle when its own PATH search fails, which
- * never reaches exec. Exporting it as a function reaches every bash in the
- * process tree, `sh -c` included (bash in POSIX mode; /bin/sh is bash in
- * the freedesktop runtimes). An app's own handler is left alone. */
-__attribute__((constructor)) static void init(void) {
+/* ---- the payload and the constructor ----
+ *
+ * The command is <payload>/bin/flatpark-spawn, where <payload> is the
+ * directory above the one this library was loaded from: found once, in the
+ * constructor (dladdr), and read-only from then on, also in vfork
+ * children. Empty when it could not be found (a path longer than the
+ * buffer, a relative LD_PRELOAD entry realpath cannot resolve): then
+ * nothing is routed. Not PATH_MAX: a .bss of that size would be a page of
+ * its own in every process (TestNoBssOnlyPages). */
+#define HELPER_MAX 1024
+static char helper[HELPER_MAX];
+
+/* <payload>'s length in helper (helper is <payload>/bin/flatpark-spawn). */
+static size_t payload_len;
+
+static void find_helper(void) {
+    Dl_info info;
+    if (!dladdr((void *)&helper, &info) || !info.dli_fname) return;
+    const char *lib = info.dli_fname;
+    char resolved[PATH_MAX];
+    if (lib[0] != '/') {
+        if (!realpath(lib, resolved)) return;
+        lib = resolved;
+    }
+    /* <payload>/lib/<library>: two components up. */
+    const char *slash = strrchr(lib, '/');
+    if (!slash || slash == lib) return;
+    const char *up = slash - 1;
+    while (up > lib && *up != '/') up--;
+    if (*up != '/') return;
+    size_t n = (size_t)(up - lib);
+    static const char tail[] = "/bin/" FPS_NAME;
+    if (n + sizeof(tail) > sizeof(helper)) return;
+    memcpy(helper, lib, n);
+    memcpy(helper + n, tail, sizeof(tail));
+    payload_len = n;
+}
+
+/* Whether dir is an entry of the colon-separated list. */
+static int list_has(const char *list, const char *dir) {
+    size_t n = strlen(dir);
+    for (const char *p = list; p && *p;) {
+        const char *end = strchr(p, ':');
+        size_t len = end ? (size_t)(end - p) : strlen(p);
+        if (len == n && strncmp(p, dir, n) == 0) return 1;
+        if (!end) break;
+        p = end + 1;
+    }
+    return 0;
+}
+
+static int is_dir(const char *path) {
+    struct stat st;
+    return stat(path, &st) == 0 && S_ISDIR(st.st_mode);
+}
+
+/* The constructor's strings are built on its stack (it runs on the main
+ * thread's, in a freshly executed process) with route.c's fps_append: the
+ * library imports no allocator and no stdio (TestNoHeapOrStdioImports).
+ * A value that does not fit is not set. */
+#define ENV_BUF 16384
+
+/* libc's setenv, not the program's: bash has a setenv of its own (it
+ * works on its shell variables, which do not exist yet when a
+ * constructor runs) and, the executable coming first, a plain call would
+ * reach that one. */
+typedef int (*setenv_fn)(const char *, const char *, int);
+static setenv_fn libc_setenv;
+
+/* Sets name to the concatenation of parts (NULL ends them). */
+static void set_joined(const char *name, const char *const parts[]) {
+    char buf[ENV_BUF];
+    size_t pos = 0;
+    for (size_t i = 0; parts[i]; i++)
+        if (fps_append(buf, sizeof(buf), &pos, parts[i], strlen(parts[i])) < 0) return;
+    libc_setenv(name, buf, 1);
+}
+
+/* path as a word for the shell: as is when it has nothing special, else in
+ * single quotes; -1 when it has a single quote itself. The same rule as
+ * deploy's shellWord (the override's BASH_FUNC value). */
+static int shell_word(const char *path, char *out, size_t cap) {
+    int plain = 1;
+    for (const char *p = path; *p; p++) {
+        char c = *p;
+        if (c == '\'') return -1;
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+              strchr("/._+-@%:,=", c)))
+            plain = 0;
+    }
+    size_t pos = 0;
+    if (!plain && fps_append(out, cap, &pos, "'", 1) < 0) return -1;
+    if (fps_append(out, cap, &pos, path, strlen(path)) < 0) return -1;
+    if (!plain && fps_append(out, cap, &pos, "'", 1) < 0) return -1;
+    return 0;
+}
+
+/* The app's level as its policy file says (explicit without one). */
+static int constructor_level(const char *cache) {
+    char path[PATH_MAX];
+    size_t pos = 0;
+    if (fps_append(path, sizeof(path), &pos, cache, strlen(cache)) < 0 ||
+        fps_append(path, sizeof(path), &pos, "/" FPS_CACHE_POLICY, strlen("/" FPS_CACHE_POLICY)) < 0)
+        return FPS_LEVEL_EXPLICIT;
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return FPS_LEVEL_EXPLICIT;
+    /* The level line comes right after the gen line. */
+    char buf[512];
+    ssize_t len = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (len <= 0) return FPS_LEVEL_EXPLICIT;
+    buf[len] = '\0';
+    return fps_policy_level(buf);
+}
+
+/* The automatic shims' directory: <cache>/auto-<version>, the version
+ * being <payload>'s last component. 0 when it fits. */
+static int auto_dir(const char *cache, char *out, size_t cap) {
+    const char *version = helper;
+    for (size_t i = 0; i < payload_len; i++)
+        if (helper[i] == '/') version = helper + i + 1;
+    size_t vlen = (size_t)(helper + payload_len - version), pos = 0;
+    if (vlen == 0 || fps_append(out, cap, &pos, cache, strlen(cache)) < 0 ||
+        fps_append(out, cap, &pos, "/" FPS_AUTO_DIR "-", strlen("/" FPS_AUTO_DIR "-")) < 0 || fps_append(out, cap, &pos, version, vlen) < 0)
+        return -1;
+    return 0;
+}
+
+/* Set up, in every process the library is loaded in (README, Shims and
+ * Shells). Each step is a string comparison where the parent already did
+ * it (the environment is inherited); a stat or a read only where it has
+ * not.
+ *   - FLATPARK_SPAWN_SHIMS (the app's shims for this payload) first in
+ *     PATH, when it exists (not below a shim's local fallback).
+ *   - The automatic shims, <cache>/auto-<version> (the agent makes them
+ *     from the host's login PATH): last in PATH at levels full and
+ *     fallback, not at all below. Only what the sandbox lacks reaches
+ *     them; a name it has is the preload library's to route (first in
+ *     PATH they took over the app's own scripts: `env`, `realpath`, `ln`
+ *     in VS Code's launcher).
+ *   - <payload>/share last in XDG_DATA_DIRS: fish loads its
+ *     command-not-found hook from there.
+ *   - bash's command_not_found_handle, exported as a function: it reaches
+ *     every bash in the process tree, `sh -c` included (bash in POSIX
+ *     mode; /bin/sh is bash in the freedesktop runtimes). The override
+ *     gives it too (for a bash flatpak starts directly, which reads its
+ *     environment before any constructor), and an app's own handler is
+ *     left alone. */
+static void set_up_environment(void) {
+    const char *path = env_get(NULL, "PATH");
+    const char *shims = env_get(NULL, FPS_ENV("SHIMS"));
+    /* Below a shim's local fallback (cmd/flatpark-spawn runShim, which
+     * takes both shim directories out of PATH and sets this): the
+     * sandbox's own program and what it runs stay without shims, as they
+     * did in 0.3, else the next shim would find itself run again from its
+     * own fallback. */
+    const char *depth = env_get(NULL, FPS_ENV("SHIM_DEPTH"));
+    int no_shims = depth && *depth;
+    if (!no_shims && shims && shims[0] == '/' && !list_has(path, shims) && is_dir(shims)) {
+        const char *parts[] = {shims, path && *path ? ":" : NULL, path, NULL};
+        set_joined("PATH", parts);
+        path = env_get(NULL, "PATH");
+    }
+
+    const char *cache = env_get(NULL, FPS_ENV("CACHE"));
+    char autodir[PATH_MAX];
+    if (!no_shims && cache && cache[0] == '/' && auto_dir(cache, autodir, sizeof(autodir)) == 0 &&
+        !list_has(path, autodir)) {
+        int level = constructor_level(cache);
+        if ((level == FPS_LEVEL_FULL || level == FPS_LEVEL_FALLBACK) && is_dir(autodir)) {
+            if (!path || !*path) {
+                libc_setenv("PATH", autodir, 1);
+            } else {
+                const char *parts[] = {path, ":", autodir, NULL};
+                set_joined("PATH", parts);
+            }
+        }
+    }
+
+    char share[HELPER_MAX + 8];
+    memcpy(share, helper, payload_len);
+    memcpy(share + payload_len, "/share", sizeof("/share"));
+    const char *data = env_get(NULL, "XDG_DATA_DIRS");
+    if (!data || !*data) {
+        const char *parts[] = {"/usr/local/share:/usr/share:", share, NULL};
+        set_joined("XDG_DATA_DIRS", parts);
+    } else if (!list_has(data, share)) {
+        const char *parts[] = {data, ":", share, NULL};
+        set_joined("XDG_DATA_DIRS", parts);
+    }
+
+    if (!env_get(NULL, "BASH_FUNC_command_not_found_handle%%")) {
+        char word[HELPER_MAX + 2];
+        if (shell_word(helper, word, sizeof(word)) == 0) {
+            const char *parts[] = {"() { ", word, " " FPS_MODE_SHELL " \"${0##*/}\" \"$@\"; }", NULL};
+            set_joined("BASH_FUNC_command_not_found_handle%%", parts);
+        }
+    }
+}
+
+/* setenv changes an existing variable in place, but makes environ a new
+ * array to add one (and a libc may copy it at any change); the original
+ * array, on the stack, is what main gets as its third argument, and bash
+ * builds its variables from that, not from environ: a bash
+ * launcher or terminal, and everything it starts (a static Go program
+ * among them), would never see the constructor's PATH. So the entries of
+ * the original array whose variable setenv changed are pointed at the new
+ * strings. A variable it does not have cannot be added there (PATH and
+ * XDG_DATA_DIRS always are, under flatpak; the bash handler comes with
+ * the override). */
+static void update_original(char **envp) {
+    if (!envp || envp == environ) return;
+    for (size_t i = 0; envp[i]; i++) {
+        const char *eq = strchr(envp[i], '=');
+        if (!eq) continue;
+        size_t n = (size_t)(eq - envp[i]);
+        for (char **e = environ; e && *e; e++)
+            if (strncmp(*e, envp[i], n + 1) == 0) {
+                envp[i] = *e;
+                break;
+            }
+    }
+}
+
+/* glibc calls a library's constructors with (argc, argv, envp), envp
+ * being the original environment array (update_original). */
+__attribute__((constructor)) static void init(int argc, char **argv, char **envp) {
+    (void)argc;
+    (void)argv;
     resolve();
     self_pid = getpid();
     pthread_atfork(NULL, NULL, after_fork_child);
-    if (!active()) return;
-    setenv("BASH_FUNC_command_not_found_handle%%",
-           "() { " FPS_HELPER " " FPS_MODE_SHELL " \"${0##*/}\" \"$@\"\n}", 0);
+    find_helper();
+    if (!active() || !helper[0]) return;
+    *(void **)(&libc_setenv) = dlsym(RTLD_NEXT, "setenv");
+    if (!libc_setenv) libc_setenv = setenv;
+    set_up_environment();
+    update_original(envp);
 }
 
 /* 1 when the app was granted the host's /tmp (`--filesystem=/tmp`).
@@ -384,7 +617,7 @@ static size_t fill_argv(char **out, const char *target, char *const argv[]) {
 
 static int launch_with(enum launch_how how, char *const argv[], char *const envp[],
                        const struct spawn_args *sa) {
-    if (how == LAUNCH_EXEC) return real_execve(FPS_HELPER, argv, envp);
+    if (how == LAUNCH_EXEC) return real_execve(helper, argv, envp);
     return sa->real(sa->pid, sa->file, sa->fa, sa->attr, argv, envp);
 }
 
@@ -481,7 +714,7 @@ static NOINLINE int wait_helper(pid_t pid, int *status) {
 }
 
 /* Whether this call runs in a signal handler, as far as that can be told
- * (DESIGN.md, 信号处理函数与 vfork 子进程): on the alternate signal stack,
+ * (README, The exec path): on the alternate signal stack,
  * or with a synchronous fault signal (or SIGABRT) blocked, which a program
  * does not do outside the handler of that signal (where the kernel blocks
  * it). A handler on the normal stack for another signal is not seen. */
@@ -502,7 +735,7 @@ static NOINLINE int in_signal_handler(void) {
  * and stdout at /dev/null itself in these modes. */
 static int run_helper(char *const argv[]) {
     pid_t pid;
-    struct spawn_args a = {real_posix_spawn, FPS_HELPER, &pid, NULL, NULL};
+    struct spawn_args a = {real_posix_spawn, helper, &pid, NULL, NULL};
     if (launch(NULL, argv, environ, LAUNCH_SPAWN, &a) != 0) return -1;
     int status;
     if (wait_helper(pid, &status) != 0 || !WIFEXITED(status)) return -1;
@@ -545,7 +778,6 @@ static void make_ctx(struct fps_ctx *ctx, struct scratch *s, char *const envp[])
     /* First: it may use the part of the block the rest goes into. */
     ctx->tmp_shared = tmp_shared(s);
     ctx->path = env_get(envp, "PATH");
-    ctx->local_list = env_get(envp, FPS_ENV("LOCAL"));
     ctx->shim_dir = env_get(envp, FPS_ENV("SHIMS"));
     ctx->cwd = physical_cwd(s->u.d.cwd, sizeof(s->u.d.cwd));
     /* The cache is per working directory: what the host has depends on it
@@ -637,6 +869,11 @@ static void publish_level(const struct policy_key *k, int level) {
     __atomic_store_n(&policy_cache.seq, s + 2, __ATOMIC_RELEASE);
 }
 
+/* The cached level (policy_cache, struct scratch) carries this bit for a
+ * file of a format this version does not know: read as level explicit,
+ * and refreshed (refresh_due). */
+#define STALE_FORMAT 0x100
+
 /* Reads the file into the block's policy (FPS_POLICY_MAX bytes); 0 when it
  * holds the file of key *k afterwards (k is updated to what was read: the
  * file may have been replaced since stat). */
@@ -656,7 +893,7 @@ static NOINLINE int read_policy(const char *path, struct scratch *s, struct poli
     s->policy[len] = '\0';
     policy_key_of(&st, k);
     s->key = *k;
-    s->level = fps_policy_level(s->policy);
+    s->level = fps_policy_level(s->policy) | (fps_policy_format_known(s->policy) ? 0 : STALE_FORMAT);
     s->key_valid = 1;
     return 0;
 }
@@ -670,13 +907,14 @@ static int wants_text(int level, int need) {
     return need != NEED_LEVEL && (level >= FPS_LEVEL_LISTED || (need == NEED_SHIM && level > FPS_LEVEL_OFF));
 }
 
-/* The policy file's path fits here for any real cache directory
- * ($XDG_RUNTIME_DIR/app/$FLATPAK_ID/flatpark-spawn); a longer one is
+/* The policy file's path fits here for any usual cache directory
+ * (~/.local/share/flatpak/flatpark-spawn/apps/<app-id>); a longer one is
  * built in the scratch block. */
 #define POLICY_PATH_STACK 256
 
 struct policy {
     int level;
+    int stale_format; /* a format this version does not know (level explicit) */
     const char *text; /* NULL: not read (not needed), or there is none */
     const char *path; /* the file, when there is one */
     long long mtime;  /* its mtime, seconds */
@@ -689,6 +927,7 @@ struct policy {
 static NOINLINE int load_policy(char *const envp[], int need, struct claim *c,
                                 char small[POLICY_PATH_STACK], struct policy *p) {
     p->level = FPS_LEVEL_EXPLICIT;
+    p->stale_format = 0;
     p->text = NULL;
     p->path = NULL;
     const char *cache = env_get(envp, FPS_ENV("CACHE"));
@@ -712,8 +951,9 @@ static NOINLINE int load_policy(char *const envp[], int need, struct claim *c,
     policy_key_of(&st, &k);
     int level;
     int known = cached_level(&k, &level);
-    if (known && !wants_text(level, need)) {
-        p->level = level;
+    if (known && !wants_text(level & ~STALE_FORMAT, need)) {
+        p->level = level & ~STALE_FORMAT;
+        p->stale_format = (level & STALE_FORMAT) != 0;
         return 0;
     }
     if (claim(c) != 0) return -1;
@@ -721,8 +961,10 @@ static NOINLINE int load_policy(char *const envp[], int need, struct claim *c,
     if (!(s->key_valid && policy_key_eq(&s->key, &k)) && read_policy(path, s, &k) != 0) return 0;
     if (!known) publish_level(&k, s->level);
     p->mtime = s->key.sec;
-    p->level = s->level;
-    if (wants_text(s->level, need)) p->text = s->policy;
+    p->level = s->level & ~STALE_FORMAT;
+    p->stale_format = (s->level & STALE_FORMAT) != 0;
+    /* A file of an unknown format is no policy: not even its lists. */
+    if (wants_text(p->level, need) && !p->stale_format) p->text = s->policy;
     return 0;
 }
 
@@ -734,9 +976,12 @@ static NOINLINE int load_policy(char *const envp[], int need, struct claim *c,
  * wider configuration would never arrive: so at the levels that route,
  * a policy file older than FPS_POLICY_REFRESH is brought up to date
  * before the exec is decided (the command's policy mode: one round trip
- * to the agent, which looks nothing up). The command renews the mtime of
- * an unchanged policy whenever an answer brings it (sandbox.StorePolicy),
- * so an app that talks to the host anyway does not refresh.
+ * to the agent, which looks nothing up, and writes the file). The agent
+ * renews the mtime of an unchanged policy whenever it answers
+ * (policyfile.Store), so an app that talks to the host anyway does not
+ * refresh. A file of a format this version does not know (another
+ * version's agent wrote it) is refreshed the same way, at any level: this
+ * version's agent then writes it again.
  *
  * Once per FPS_POLICY_REFRESH for the whole app, not per process: whoever
  * refreshes first sets the file's mtime to now, and every other process
@@ -744,7 +989,7 @@ static NOINLINE int load_policy(char *const envp[], int need, struct claim *c,
  * (else every exec would try). Not in a signal handler, and not in a vfork
  * child, whose parent waits: that exec decides by the policy it has. */
 static int refresh_due(const struct policy *p) {
-    if (!p->path || p->level < FPS_LEVEL_LISTED) return 0;
+    if (!p->path || (p->level < FPS_LEVEL_LISTED && !p->stale_format)) return 0;
     struct timespec ts;
     clock_gettime(CLOCK_REALTIME, &ts);
     long long age = (long long)ts.tv_sec - p->mtime;
@@ -776,7 +1021,7 @@ static NOINLINE int policy_for_exec(char *const envp[], int need, struct claim *
 static enum fps_route decide(const char *file, char *const argv[], char *const envp[],
                              int path_search, const char **target) {
     *target = NULL;
-    if (!active_in(envp)) return FPS_LOCAL;
+    if (!active_in(envp) || !helper[0]) return FPS_LOCAL;
     struct fps_ctx ctx;
     memset(&ctx, 0, sizeof(ctx));
     ctx.shim_dir = env_get(envp, FPS_ENV("SHIMS"));
@@ -898,7 +1143,7 @@ static int spawn_routed(spawn_fn real, int path_search, pid_t *pid, const char *
     resolve();
     const char *target;
     if (decide(file, argv, envp, path_search, &target) == FPS_HOST) {
-        struct spawn_args h = {real_posix_spawn, FPS_HELPER, pid, fa, attr};
+        struct spawn_args h = {real_posix_spawn, helper, pid, fa, attr};
         if (launch(target, argv, envp, LAUNCH_SPAWN, &h) == 0) return 0;
     }
     return real(pid, file, fa, attr, argv, envp);
@@ -979,7 +1224,7 @@ static int delegate_socket(int domain, int type, int protocol, int *fds, size_t 
     int rc = posix_spawn_file_actions_init(&fa);
     if (rc == 0) {
         posix_spawn_file_actions_adddup2(&fa, ctl[1], 3);
-        rc = real_posix_spawn(&pid, FPS_HELPER, &fa, NULL, argv, environ);
+        rc = real_posix_spawn(&pid, helper, &fa, NULL, argv, environ);
         posix_spawn_file_actions_destroy(&fa);
     }
     close(ctl[1]);
@@ -1004,7 +1249,7 @@ static int delegates_sockets(void) {
 EXPORT int socket(int domain, int type, int protocol) {
     resolve();
     int fd = real_socket(domain, type, protocol);
-    if (fd >= 0 || errno != EAFNOSUPPORT || !active()) return fd;
+    if (fd >= 0 || errno != EAFNOSUPPORT || !active() || !helper[0]) return fd;
     if (!delegates_sockets()) {
         errno = EAFNOSUPPORT;
         return -1;
@@ -1020,7 +1265,7 @@ EXPORT int socket(int domain, int type, int protocol) {
 EXPORT int socketpair(int domain, int type, int protocol, int sv[2]) {
     resolve();
     int r = real_socketpair(domain, type, protocol, sv);
-    if (r == 0 || errno != EAFNOSUPPORT || !active()) return r;
+    if (r == 0 || errno != EAFNOSUPPORT || !active() || !helper[0]) return r;
     if (!delegates_sockets()) {
         errno = EAFNOSUPPORT;
         return -1;

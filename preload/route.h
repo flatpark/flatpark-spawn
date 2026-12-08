@@ -1,6 +1,6 @@
 /* Where an exec goes: the sandbox or the host. Pure decision code, no libc
  * hooks, so that the Go tests can drive it through cgo (internal/routetest).
- * The rules and their reasons are in DESIGN.md, "判定表". */
+ * The rules and their reasons are in README, "Routing" and "What runs where". */
 #ifndef FPS_ROUTE_H
 #define FPS_ROUTE_H
 
@@ -15,12 +15,21 @@ enum fps_route { FPS_LOCAL = 0, FPS_HOST = 1 };
 #define FPS_NEG_TTL_LOCAL 60
 #define FPS_NEG_TTL_MISSING 3
 
-/* Levels (spawnconf.Level; DESIGN.md, 级别), from the policy file. */
+/* Levels (spawnconf.Level; README, Levels), from the policy file. */
 #define FPS_LEVEL_OFF 0
 #define FPS_LEVEL_EXPLICIT 1
 #define FPS_LEVEL_LISTED 2
 #define FPS_LEVEL_FALLBACK 3
 #define FPS_LEVEL_FULL 4
+
+/* The command's own names (names.mk's NAME and COMPAT_NAME;
+ * internal/routetest checks that they agree). A link of the first name,
+ * or of a name starting with the second, in the shim directory is the
+ * command itself (its command line, host-spawn's), never a shim to route:
+ * deploy.Sync puts both in every app's shim directory. Nor are these names
+ * routed as bare names: the host's copy is another program. */
+#define FPS_CMD_NAME "flatpark-spawn"
+#define FPS_CMD_COMPAT "host-spawn"
 
 /* Results of fps_host_lookup_fn. */
 #define FPS_LOOKUP_HOST 1
@@ -29,8 +38,8 @@ enum fps_route { FPS_LOCAL = 0, FPS_HOST = 1 };
 
 /* Room for one path built by the functions below (fps_path_has,
  * fps_cache_state): ctx->buf. Not on the stack: the exec hooks may run on
- * a signal handler's alternate stack or a small thread stack (DESIGN.md,
- * exec 路径的栈). */
+ * a signal handler's alternate stack or a small thread stack (README,
+ * The exec path). */
 #define FPS_PATH_BUF 4096
 
 /* Timing shared with the command (internal/sandbox, which a Go test
@@ -44,7 +53,7 @@ enum fps_route { FPS_LOCAL = 0, FPS_HOST = 1 };
 #define FPS_HELPER_WAIT_MS (FPS_ANSWER_TIMEOUT_MS + 2000)
 /* A policy file older than this is refreshed before the next exec that
  * routes by it (sandbox.PolicyRefresh): a wider configuration reaches an
- * app whose old policy would never ask the host (DESIGN.md, 生效时间). */
+ * app whose old policy would never ask the host (README, Policy, caches and when a change applies). */
 #define FPS_POLICY_REFRESH 30
 
 struct fps_ctx;
@@ -53,7 +62,6 @@ typedef int (*fps_host_lookup_fn)(const struct fps_ctx *, const char *name);
 
 struct fps_ctx {
     const char *path;       /* the sandbox's PATH */
-    const char *local_list; /* FLATPARK_SPAWN_LOCAL: names kept local, ':'-separated */
     const char *cache_host; /* <cache>/host, or NULL when there is no cache */
     const char *cache_none; /* <cache>/none, or NULL */
     const char *cwd;        /* current directory, or NULL */
@@ -78,17 +86,25 @@ enum fps_route fps_route_exec(const struct fps_ctx *ctx, const char *file,
                               char *const argv[], int path_search,
                               const char **target);
 
-/* The policy file (DESIGN.md, 缓存布局的变化): one field per line,
+/* The policy file (README, Policy, caches and when a change applies): one field per line,
+ *   format <n>      (none: 1; FPS_POLICY_FORMAT is the one this version reads)
  *   gen <generation>
  *   level <off|explicit|listed|fallback|full>
  *   forward <name or absolute path>
  *   local <name>
- * written by the command after every answer of the host agent. */
+ * written on the host by the agent (internal/policyfile) and by
+ * deploy.Sync. A file of another format is read as no policy (level
+ * explicit) and refreshed: this version's agent writes it again. */
+#define FPS_POLICY_FORMAT "1"
 /* The longest policy file read (proto.MaxPolicy); a longer one counts as
  * missing, i.e. level explicit. */
 #define FPS_POLICY_MAX 16384
-/* The level the text names; FPS_LEVEL_EXPLICIT without a (known) level. */
+/* The level the text names; FPS_LEVEL_EXPLICIT without a (known) level,
+ * and for a format this version does not know. */
 int fps_policy_level(const char *policy);
+/* Whether the text is of FPS_POLICY_FORMAT (no format line counts as 1;
+ * the first format line decides). */
+int fps_policy_format_known(const char *policy);
 /* Whether a line "<key> <value>" is in the text. */
 int fps_policy_has(const char *policy, const char *key, const char *value);
 
@@ -99,7 +115,7 @@ int fps_mentions_private_path(const struct fps_ctx *ctx, const char *arg);
 int fps_list_has(const char *list, const char *name);
 int fps_valid_name(const char *name);
 int fps_is_path_candidate(const struct fps_ctx *ctx, const char *file, char *const argv[]);
-/* Whether file is <shim_dir>/<valid name> (DESIGN.md, shim). */
+/* Whether file is <shim_dir>/<valid name> (README, Shims). */
 int fps_in_shim_dir(const struct fps_ctx *ctx, const char *file);
 
 /* Cache state of a bare name. */

@@ -2,8 +2,8 @@
 # Turns the names in names.mk (passed in the environment by the Makefile)
 # into Go or C source. Usage: gen-names.sh go|spawnconf|c
 #   go         internal/names/names.go
-#   spawnconf  spawnconf/names.go: the few names the public package needs,
-#              unexported (it may not import internal/names)
+#   spawnconf  spawnconf/names.go: the few names the public packages need,
+#              unexported (they may not import internal/names)
 #   c          .build/gen/names.h
 set -eu
 
@@ -21,25 +21,22 @@ const (
 	Module        = "$MODULE"
 	EnvPrefix     = "$ENV_PREFIX"
 	Lib           = "$LIB"
-	ExtID         = "$EXT_ID"
-	ExtBranch     = "$EXT_BRANCH"
-	Mount         = "$MOUNT"
 	CompatName    = "$COMPAT_NAME"
+	AppsDir       = "$APPS_DIR"
 	CacheCwd      = "$CACHE_CWD"
 	CacheHost     = "$CACHE_HOST"
 	CacheNone     = "$CACHE_NONE"
 	CachePolicy   = "$CACHE_POLICY"
 	ShimDir       = "$SHIM_DIR"
+	AutoDir       = "$AUTO_DIR"
 	HostPathCache = "$HOST_PATH_CACHE"
 
-	ModeProbe  = "$MODE_PROBE"
 	ModeExec   = "$MODE_EXEC"
 	ModeLookup = "$MODE_LOOKUP"
 	ModePolicy = "$MODE_POLICY"
 	ModeShell  = "$MODE_SHELL"
 	ModeSocket = "$MODE_SOCKET"
 	ModeAgent  = "$MODE_AGENT"
-	ModeCLI    = "$MODE_CLI"
 )
 
 // Version is set at build time with -ldflags -X.
@@ -60,6 +57,7 @@ package spawnconf
 const (
 	projectName = "$NAME"
 	envPrefix   = "$ENV_PREFIX"
+	compatName  = "$COMPAT_NAME"
 )
 
 // envName is the name of one of the project's environment variables.
@@ -75,12 +73,11 @@ c)
 #define FPS_ENV_PREFIX "$ENV_PREFIX"
 #define FPS_ENV(suffix) FPS_ENV_PREFIX "_" suffix
 #define FPS_LIB "$LIB"
-#define FPS_MOUNT "$MOUNT"
-#define FPS_HELPER FPS_MOUNT "/bin/" FPS_NAME
 #define FPS_CACHE_CWD_DIR "$CACHE_CWD"
 #define FPS_CACHE_HOST_DIR "$CACHE_HOST"
 #define FPS_CACHE_NONE_DIR "$CACHE_NONE"
 #define FPS_CACHE_POLICY "$CACHE_POLICY"
+#define FPS_AUTO_DIR "$AUTO_DIR"
 #define FPS_MODE_EXEC "$MODE_EXEC"
 #define FPS_MODE_LOOKUP "$MODE_LOOKUP"
 #define FPS_MODE_POLICY "$MODE_POLICY"

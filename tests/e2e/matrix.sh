@@ -1,13 +1,27 @@
 #!/bin/sh
-# The e2e matrix for one installed consumer app (run.sh sets it up).
-# Usage: WORK=dir matrix.sh APP-ID. Prints ok/FAIL/skip per check.
+# The e2e matrix for one installed test app that flatpark-spawn is switched
+# on for (run.sh sets it up). Usage: matrix.sh APP-ID, with run.sh's
+# environment. Prints ok/FAIL/skip per check.
+#
+# The app's launcher is preloaded too (the override sets LD_PRELOAD for
+# every process): at level full a bare `sh` or `python3` it execs runs on
+# the host, as in an app installed on the host. Checks that look at the
+# sandbox itself use /bin/sh and /usr/bin/python3.
 set -u
 
 APP=$1
 T=$WORK/matrix-$APP
 mkdir -p "$T"
 P=/app/libexec/spawn-test/exec-probe
-SPAWN=/app/lib/flatpark-spawn/bin/flatpark-spawn
+SPAWN=${SPAWN:?run.sh sets SPAWN}
+# host-spawn's name and a host-spawn shim (a link named after a host
+# command), as an app's own files would carry them: links to the command
+# in a directory the app is given.
+APPBIN=$WORK/appbin-$APP
+mkdir -p "$APPBIN"
+ln -sf "$SPAWN" "$APPBIN/host-spawn"
+ln -sf "$SPAWN" "$APPBIN/fps-test-hostonly"
+HS=$APPBIN/host-spawn
 pass=0
 failed=0
 skipped=0
@@ -20,7 +34,7 @@ bad() {
     for l in "$@"; do printf '       %s\n' "$l"; done
 }
 skip() { skipped=$((skipped + 1)); echo "skip - $1: $2"; }
-run() { flatpak run "$APP" "$@"; }
+run() { flatpak run --filesystem="$APPBIN:ro" "$APP" "$@"; }
 
 # expect NAME WANT CMD...: stdout must be exactly WANT, exit 0.
 expect() {
@@ -59,9 +73,17 @@ host_os=$(cat /etc/os-release)
 login() { "${SHELL:-/bin/sh}" -lic "$1" </dev/null 2>/dev/null | tail -n1; }
 
 # ---- enabled ----
-expect "enable.sh probed and set the preload" \
-    "1 /app/lib/flatpark-spawn/lib/libflatpark-spawn.so" \
-    sh -c 'echo "$FLATPARK_SPAWN_ENABLE $LD_PRELOAD"'
+expect "the override set the preload and the switch" \
+    "1 $SROOT/$V1/lib/libflatpark-spawn.so" \
+    /bin/sh -c 'echo "$FLATPARK_SPAWN_ENABLE $LD_PRELOAD"'
+
+# flatpark-spawn and host-spawn: links in the app's shim directory (sync
+# puts them there), in PATH, run as our command line and host-spawn's.
+SHIMDIR=$SROOT/apps/$APP/shims-$V1
+expect "in the app: flatpark-spawn in PATH, from the shim directory" "$SHIMDIR/flatpark-spawn $V1" \
+    /bin/sh -c 'echo "$(command -v flatpark-spawn) $(flatpark-spawn --version)"'
+expect "in the app: host-spawn true (host-spawn's command line, run on the host)" "$SHIMDIR/host-spawn rc=0" \
+    /bin/sh -c 'host-spawn true; rc=$?; echo "$(command -v host-spawn) rc=$rc"'
 
 # ---- tools only in the login PATH ----
 tool=
@@ -77,7 +99,7 @@ if [ -n "$tool" ]; then
     want=$(login "$tool $flag")
     expect "login-PATH-only tool: execvp $tool $flag matches the host's \$SHELL -lic" "$want" $P execvp "$tool" "$flag"
     expect "login-PATH-only tool: Python subprocess $tool $flag" "$want" \
-        python3 -c "import subprocess; subprocess.run(['$tool', '$flag'], check=True)"
+        /usr/bin/python3 -c "import subprocess; subprocess.run(['$tool', '$flag'], check=True)"
 else
     skip "login-PATH-only tool" "none of node, go, gh is in the login PATH but not the session PATH here"
 fi
@@ -130,13 +152,18 @@ fi
 # ---- same name: host by default, sandbox for sandbox paths ----
 expect "same name goes to the host: execvp cat /etc/os-release" "$host_os" $P execvp cat /etc/os-release
 expect "same name goes to the host: Python subprocess cat" "$host_os" \
-    python3 -c "import subprocess; subprocess.run(['cat', '/etc/os-release'], check=True)"
+    /usr/bin/python3 -c "import subprocess; subprocess.run(['cat', '/etc/os-release'], check=True)"
 expect "same name goes to the host: bash's own PATH search" "$host_os" /bin/sh -c 'cat /etc/os-release'
 expect "/app argument stays in the sandbox: cat /app/..." sandbox-marker $P execvp cat /app/share/spawn-test/marker.txt
 expect "/app inside sh -c stays in the sandbox" sandbox-marker $P execvp sh -c 'cat /app/share/spawn-test/marker.txt'
 expect "sandbox-only tool runs in the sandbox" own-tool-ok $P execvp fps-own-tool
-expect "FLATPARK_SPAWN_LOCAL keeps a name local" "$(flatpak run --command=cat "$APP" /etc/os-release)" \
-    sh -c 'FLATPARK_SPAWN_LOCAL=sed:cat exec cat /etc/os-release'
+# local: (the policy's list, the only one since 0.4's cleanup)
+printf '%s\n' "$BASECFG" "local: [sed, cat]" >"$CFG"
+"$CTL" sync "$APP" >/dev/null 2>&1
+expect "local: in config.yaml keeps a name local" "$(flatpak run --command=cat "$APP" /etc/os-release)" \
+    /bin/sh -c 'exec cat /etc/os-release'
+printf '%s\n' "$BASECFG" >"$CFG"
+"$CTL" sync "$APP" >/dev/null 2>&1
 
 # ---- indirect callers ----
 expect "execvp of a host-only command" host-only-ok $P execvp fps-test-hostonly
@@ -174,7 +201,7 @@ fi
 # been. The process already is flatpark-spawn when the host says no, so the
 # caller sees exit 127 and "No such file or directory" (a shell prints its
 # own line as well); Python gets returncode 127 rather than
-# FileNotFoundError (see DESIGN.md, 判定表).
+# FileNotFoundError (see README, Known limits).
 rnd=$$-$(od -An -N4 -tx4 /dev/urandom | tr -d ' ')
 for nope in "/usr/bin/fps-test-nope-$rnd" "$HOME/.local/bin/fps-test-nope-$rnd"; do
     run $P execve "$nope" >"$T/out" 2>"$T/err"
@@ -199,15 +226,16 @@ expect "sh -c (sh itself goes to the host)" host-only-ok $P execvp sh -c fps-tes
 expect "/bin/sh -c (command_not_found_handle)" host-only-ok $P execve /bin/sh -c fps-test-hostonly
 expect "nested /bin/sh -c" host-only-ok $P execve /bin/sh -c '/bin/sh -c fps-test-hostonly'
 expect "bash -c" host-only-ok $P execve /bin/bash -c fps-test-hostonly
-expect "an app's sh -c (launcher not preloaded, sh is)" host-only-ok sh -c fps-test-hostonly
-expect "Python subprocess" host-only-ok python3 -c "import subprocess; subprocess.run(['fps-test-hostonly'], check=True)"
-expect "Python subprocess shell=True" host-only-ok python3 -c "import subprocess; subprocess.run('fps-test-hostonly', shell=True, check=True)"
-expect "Python os.system" host-only-ok python3 -c "import os, sys; sys.exit(os.waitstatus_to_exitcode(os.system('fps-test-hostonly')))"
+expect "the launcher's exec of sh -c (sh itself goes to the host at full)" host-only-ok sh -c fps-test-hostonly
+expect "Python subprocess" host-only-ok /usr/bin/python3 -c "import subprocess; subprocess.run(['fps-test-hostonly'], check=True)"
+expect "Python subprocess shell=True" host-only-ok /usr/bin/python3 -c "import subprocess; subprocess.run('fps-test-hostonly', shell=True, check=True)"
+expect "Python os.system" host-only-ok /usr/bin/python3 -c "import os, sys; sys.exit(os.waitstatus_to_exitcode(os.system('fps-test-hostonly')))"
 expect "env (sandbox's /usr/bin/env)" host-only-ok $P execve /usr/bin/env fps-test-hostonly
 expect "env (bare, goes to the host)" host-only-ok $P execvp env fps-test-hostonly
-expect "xargs" host-only-ok sh -c 'echo | /usr/bin/xargs fps-test-hostonly'
-expect "host-spawn shim symlink" host-only-ok /app/libexec/spawn-test/shim/fps-test-hostonly
-node=$(login 'command -v node')
+expect "xargs" host-only-ok /bin/sh -c 'echo | /usr/bin/xargs fps-test-hostonly'
+expect "host-spawn shim symlink" host-only-ok "$APPBIN/fps-test-hostonly"
+# node's own executable (a mise shim would run mise in the sandbox).
+node=$(login 'node -p process.execPath')
 if [ -n "$node" ] && [ -x "$node" ]; then
     nodedir=$(dirname "$(dirname "$(readlink -f "$node")")")
     got=$(flatpak run --filesystem="$nodedir:ro" "$APP" "$(readlink -f "$node")" /app/share/spawn-test/node-spawn.js fps-test-hostonly 2>"$T/err")
@@ -238,7 +266,7 @@ if [ "$rc" = 111 ] && grep -q 'No such file or directory' "$T/err" && [ ! -s "$T
 else
     bad "really missing: ENOENT" "exit $rc" "$(cat "$T/err")"
 fi
-expect "Python tells FileNotFoundError from exit 127" "missing=FileNotFoundError own=127" python3 -c "
+expect "Python tells FileNotFoundError from exit 127" "missing=FileNotFoundError own=127" /usr/bin/python3 -c "
 import subprocess
 try:
     subprocess.run(['fps-test-missing-$$'])
@@ -253,7 +281,7 @@ if [ "$got" = rc=127 ] && grep -q "fps-test-missing-$$: command not found" "$T/e
 else
     bad "shell: missing command" "got: $got" "stderr: $(cat "$T/err")"
 fi
-expect "SIGTERM: the caller sees its child killed by SIGTERM (-15)" "rc=-15" python3 -c "
+expect "SIGTERM: the caller sees its child killed by SIGTERM (-15)" "rc=-15" /usr/bin/python3 -c "
 import subprocess, time
 p = subprocess.Popen(['fps-test-sleep'], stdout=subprocess.PIPE)
 time.sleep(1.5)
@@ -266,7 +294,7 @@ if pgrep -f "$HOME/.local/bin/fps-test-sleep" >/dev/null || pgrep -x -f 'sleep 3
 else
     ok "SIGTERM: the host process group is gone (sh and its sleep child)"
 fi
-expect "pipe output has no \\r and no NUL" "b'host-only-ok\\n'" python3 -c "
+expect "pipe output has no \\r and no NUL" "b'host-only-ok\\n'" /usr/bin/python3 -c "
 import subprocess; print(subprocess.run(['fps-test-hostonly'], capture_output=True).stdout)"
 run $SPAWN printf 'a\nb\n' >"$T/raw"
 if [ "$(od -An -c "$T/raw" | tr -s ' ')" = " a \n b \n" ]; then
@@ -283,7 +311,7 @@ fi
 #   character. (With `sleep N | script`, script types the terminal's EOF
 #   character when its stdin ends; that byte woke up a relay blocked reading
 #   the terminal and so, depending on timing, hid a terminal-restore hang
-#   that waited for the next key press; see DESIGN.md, 前台判断.)
+#   that waited for the next key press; see README, Terminals.)
 # - At most 30 s: then script is killed, the test app's instances too (a
 #   hung flatpark-spawn would otherwise stay), "TIMEOUT after 30s" is printed
 #   and the check fails on it instead of the whole e2e hanging.
@@ -318,7 +346,7 @@ if command -v script >/dev/null; then
     else
         bad "TTY/PTY" "terminal: $hostdev" "default: $ptydev" "-no-pty: $nopty" "stty size: $size"
     fi
-    size=$(tty_id "flatpak run $APP host-spawn stty size")
+    size=$(tty_id "flatpak run --filesystem=$APPBIN:ro $APP $HS stty size")
     if [ "$size" = "33 77" ]; then ok "TTY: host-spawn allocates a PTY like upstream"; else bad "host-spawn PTY" "stty size: $size"; fi
 else
     skip "TTY" "no script(1) on the host"
@@ -334,7 +362,7 @@ fi
 # twice.
 if command -v script >/dev/null; then
     in_app_tty() { # input-generator cmd: the terminal's output, lines joined
-        printf 'stty rows 33 cols 77\nexec flatpak run %s sh -c %s\n' \
+        printf 'stty rows 33 cols 77\nexec flatpak run %s /bin/sh -c %s\n' \
             "$APP" "'$2; echo rc=\$?'" >"$T/tty.sh"
         on_tty "$1" "exec sh $T/tty.sh" | tr '\n' ' ' | sed 's/  */ /g; s/ $//'
     }
@@ -389,44 +417,51 @@ fi
 
 # ---- host-spawn command line ----
 expect "host-spawn -no-pty -cwd -env" "$HOME|hello|xterm" \
-    sh -c "TERM=xterm FPS_E2E_VAR=hello exec host-spawn -no-pty -cwd '$HOME' -env TERM,FPS_E2E_VAR fps-test-env"
+    /bin/sh -c "TERM=xterm FPS_E2E_VAR=hello exec $HS -no-pty -cwd '$HOME' -env TERM,FPS_E2E_VAR fps-test-env"
 expect "host-spawn passes only -env (default TERM)" "$HOME|unset|xterm" \
-    sh -c "TERM=xterm FPS_E2E_VAR=hello exec host-spawn -cwd '$HOME' fps-test-env"
+    /bin/sh -c "TERM=xterm FPS_E2E_VAR=hello exec $HS -cwd '$HOME' fps-test-env"
 expect "flatpark-spawn passes the caller's environment" "$HOME|hello|xterm" \
-    sh -c "TERM=xterm FPS_E2E_VAR=hello exec $SPAWN -cwd '$HOME' fps-test-env"
-v=$(run host-spawn -version 2>&1)
+    /bin/sh -c "TERM=xterm FPS_E2E_VAR=hello exec $SPAWN -cwd '$HOME' fps-test-env"
+v=$(run "$HS" -version 2>&1)
 case $v in ?*) ok "host-spawn -version ($v)" ;; *) bad "host-spawn -version" "empty" ;; esac
-expect "host-spawn without a command opens \$SHELL" "host-shell-ok" sh -c 'echo "echo host-shell-ok; exit" | host-spawn -no-pty'
+expect "host-spawn without a command opens \$SHELL" "host-shell-ok" /bin/sh -c "echo 'echo host-shell-ok; exit' | $HS -no-pty"
 
 # ---- without the permission ----
-# FLATPARK_SPAWN_CONFIG and FLATPARK_SPAWN_STATE are the e2e's own
-# (finish-args, see run.sh), not enable.sh's.
-out=$(flatpak run --no-talk-name=org.freedesktop.Flatpak "$APP" sh -c 'env' 2>"$T/err" | grep -v '^FLATPARK_SPAWN_\(CONFIG\|STATE\)=')
-if ! printf '%s\n' "$out" | grep -qE '^(FLATPARK_SPAWN_|LD_PRELOAD=|ZYPAK_LD_PRELOAD=|BASH_FUNC_)' && [ ! -s "$T/err" ]; then
-    ok "no permission: no FLATPARK_SPAWN_*, LD_PRELOAD, BASH_FUNC_*; no output"
+# The talk-name revoked for one run (as an override of the user's would):
+# the switch's environment is there and the library is loaded, but nothing
+# reaches the host; what the app runs behaves as without flatpark-spawn,
+# except that a name with an automatic shim (on disk, at full) is that
+# shim's "command not found".
+out=$(flatpak run --no-talk-name=org.freedesktop.Flatpak "$APP" /bin/sh -c 'echo "$FLATPARK_SPAWN_ENABLE"; /bin/true' 2>"$T/err")
+if [ "$out" = 1 ] && [ ! -s "$T/err" ]; then
+    ok "no permission: the switch is set, an ordinary command runs, no output"
 else
-    bad "no permission: environment" "$(printf '%s\n' "$out" | grep -E '^(FLATPARK|LD_|ZYPAK|BASH_FUNC)')" "$(cat "$T/err")"
+    bad "no permission: environment" "$out" "$(cat "$T/err")"
 fi
 flatpak run --no-talk-name=org.freedesktop.Flatpak "$APP" $P execvp fps-test-hostonly >"$T/out" 2>"$T/err"
 rc=$?
-if [ "$rc" = 111 ] && [ "$(cat "$T/err")" = "execvp: No such file or directory" ]; then
-    ok "no permission: a missing command is the native ENOENT"
+# 111: not found at all; 127: the automatic shim, or a cached answer
+# forwarded to a host that cannot be reached, then not found here.
+if { [ "$rc" = 111 ] && [ "$(cat "$T/err")" = "execvp: No such file or directory" ]; } ||
+    { [ "$rc" = 127 ] && grep -q "fps-test-hostonly: .*\(command not found\|cannot run on the host\)" "$T/err"; } && [ ! -s "$T/out" ]; then
+    ok "no permission: a host-only command does not run (exit $rc: $(cat "$T/err"))"
 else
     bad "no permission: missing command" "exit $rc" "$(cat "$T/err")"
 fi
-got=$(flatpak run --no-talk-name=org.freedesktop.Flatpak --env=LC_ALL=C "$APP" sh -c fps-test-hostonly 2>&1)
+got=$(flatpak run --no-talk-name=org.freedesktop.Flatpak --env=LC_ALL=C "$APP" /bin/sh -c fps-test-hostonly 2>&1)
 case $got in
-*"fps-test-hostonly: command not found") ok "no permission: shell says the native 'command not found'" ;;
+*"fps-test-hostonly: command not found" | *"fps-test-hostonly: cannot run on the host: "*)
+    ok "no permission: the shell's command does not run ($got)" ;;
 *) bad "no permission: shell" "$got" ;;
 esac
 
 # ---- zypak ----
-zw=$(run sh -c 'command -v zypak-wrapper.sh || command -v zypak-wrapper' 2>/dev/null)
+zw=$(run /bin/sh -c 'command -v zypak-wrapper.sh || command -v zypak-wrapper' 2>/dev/null)
 if [ -n "$zw" ]; then
     py="import subprocess, sys; sys.exit(subprocess.run(['fps-test-hostonly']).returncode)"
     expect "zypak: ZYPAK_LD_PRELOAD carries the library into the wrapped process" host-only-ok \
         "$zw" /usr/bin/python3 -c "$py"
-    run sh -c "unset ZYPAK_LD_PRELOAD; exec $zw /usr/bin/python3 -c \"$py\"" >"$T/out" 2>&1
+    run /bin/sh -c "unset ZYPAK_LD_PRELOAD; exec $zw /usr/bin/python3 -c \"$py\"" >"$T/out" 2>&1
     if grep -q host-only-ok "$T/out"; then
         echo "note - zypak kept LD_PRELOAD here as well (control case passed without ZYPAK_LD_PRELOAD)"
     else
@@ -444,27 +479,31 @@ try:
     print('family', s.getsockopt(socket.SOL_SOCKET, socket.SO_DOMAIN))
 except OSError as e:
     print('errno', e.errno)"
-    expect "AF_VSOCK through the preload: created on the host" "family 40" python3 -c "$vs"
-    # /usr/bin/python3, not python3: a bare python3 from a preloaded env
-    # would itself run on the host (which has python3).
-    expect "AF_VSOCK bypassing the preload: EAFNOSUPPORT (97)" "errno 97" env -u LD_PRELOAD /usr/bin/python3 -c "$vs"
+    expect "AF_VSOCK through the preload: created on the host" "family 40" /usr/bin/python3 -c "$vs"
+    # /usr/bin/env and /usr/bin/python3, not bare names: those would
+    # themselves run on the host (which has them) at full.
+    expect "AF_VSOCK bypassing the preload: EAFNOSUPPORT (97)" "errno 97" /usr/bin/env -u LD_PRELOAD /usr/bin/python3 -c "$vs"
 else
     skip "AF_VSOCK" "the host itself cannot create AF_VSOCK sockets"
 fi
 
 # ---- the host configuration (config.yaml) and shims ----
-# The agent reads $CFG, a file of the e2e's own: the test apps carry
-# FLATPARK_SPAWN_CONFIG pointing at it (run.sh), so no check reads or
-# writes the user's ~/.config/flatpark-spawn. Up to here it is only
-# $BASECFG (level full, 0.2's behaviour); it is that again at the end of
-# this section. $INC is a host directory only include_path names
-# (fps-test-incl).
-setcfg() { printf '%s\n' "$BASECFG" "$@" >"$CFG"; }
+# The agent reads $CFG, ROOT/config.yaml of the e2e's own ROOT (the
+# apps' overrides name it, FLATPARK_SPAWN_ROOT), so no check reads or
+# writes the user's. Up to here it is only $BASECFG (level full); it is
+# that again at the end of this section. $INC is a host directory only
+# include_path names (fps-test-incl). Shims are made on the host
+# (flatpark-spawn sync, which Parkland and set run after a change).
+# Each change is followed by flatpark-spawn sync, as after a hand edit
+# (set and Parkland sync themselves): the app's policy and lookup cache
+# start over from the new file.
+setcfg() { printf '%s\n' "$BASECFG" "$@" >"$CFG"; sync; }
 # A file exactly as given (the checks of errors and their lines).
-rawcfg() { printf '%s\n' "$@" >"$CFG"; }
+rawcfg() { printf '%s\n' "$@" >"$CFG"; sync; }
 # A name no one has: the agent answers it, which is the next query after a
 # change of the file; the sandbox's caches start over from there.
 query() { echo "$P spawnp fps-test-query-$$-$1 >/dev/null 2>&1;"; }
+sync() { "$CTL" sync "$APP" >"$T/sync" 2>&1 || { echo "       (flatpark-spawn sync failed: $(cat "$T/sync"))"; }; }
 host_ok_rc() { # name CMD...: not forwarded, ENOENT as exec-probe reports it
     name=$1
     shift
@@ -481,15 +520,26 @@ if [ -n "$usrcmd" ]; then
     want=$("/usr/bin/$usrcmd" --version 2>/dev/null)
     noshim=fps-test-noshim-$$
     setcfg "shims: [$usrcmd, $noshim]"
-    # enable.sh makes the shims at app start and says which it could not.
-    got=$(run sh -c 'for f in "$FLATPARK_SPAWN_SHIMS"/*; do printf "%s " "${f##*/}"; done; case :$PATH: in *:"$FLATPARK_SPAWN_SHIMS":*) echo started ;; esac' 2>"$T/err")
-    if [ "$got" = "$usrcmd started" ] && grep -q "shim $noshim: not found in the host path (checked: " "$T/err"; then
-        ok "shims: $usrcmd made at app start and in PATH; $noshim (not on the host) not made, said on stderr; the app starts"
+    sync
+    # The host makes one link per name (it cannot tell from here which the
+    # host has); the constructor puts the directory first in PATH.
+    got=$(run /bin/sh -c 'for f in "$FLATPARK_SPAWN_SHIMS"/*; do printf "%s " "${f##*/}"; done; case $PATH: in "$FLATPARK_SPAWN_SHIMS":*) echo first ;; esac' 2>"$T/err")
+    wantshims=$(printf '%s\n' flatpark-spawn host-spawn "$noshim" "$usrcmd" | LC_ALL=C sort | tr '\n' ' ')first
+    got=$(printf '%s\n' $got | grep -v '^first$' | LC_ALL=C sort | tr '\n' ' ')$(case $got in *first) echo first ;; esac)
+    if [ "$got" = "$wantshims" ]; then
+        ok "shims: made by flatpark-spawn sync, first in PATH"
     else
-        bad "shims at app start" "got: $got" "stderr: $(head -c 300 "$T/err")"
+        bad "shims after sync" "got: $got" "stderr: $(head -c 300 "$T/err")"
+    fi
+    run /bin/sh -c "$noshim" >"$T/out" 2>"$T/err"
+    rc=$?
+    if [ "$rc" = 127 ] && grep -q "$noshim: command not found" "$T/err"; then
+        ok "shims: one the host lacks says 'command not found' (127), as running it directly"
+    else
+        bad "shim the host lacks" "exit $rc" "stderr: $(head -c 300 "$T/err")"
     fi
     expect "shims: sh without LD_PRELOAD runs $usrcmd by name, on the host" "$want" \
-        env -u LD_PRELOAD /bin/sh -c "$usrcmd --version"
+        /usr/bin/env -u LD_PRELOAD /bin/sh -c "$usrcmd --version"
     expect "shims: with the preload, execvp $usrcmd is forwarded as before" "$want" $P execvp "$usrcmd" --version
     if [ -n "$node" ] && [ -x "$node" ]; then
         nodebin=$(readlink -f "$node")
@@ -533,8 +583,10 @@ fi
 # the host; the first query after the change empties that.
 setcfg "exclude_path: [~/.local/bin]"
 host_ok_rc "exclude_path ~/.local/bin: fps-test-hostonly by name is no longer forwarded (ENOENT)" \
-    sh -c "$(query 1) exec $P execvp fps-test-hostonly"
-run $P execve "$HOME/.local/bin/fps-test-hostonly" >"$T/out" 2>"$T/err"
+    /bin/sh -c "$(query 1) exec $P execvp fps-test-hostonly"
+# Without home for this run: at full the path would exist in the sandbox
+# (--filesystem=home) and simply run there.
+flatpak run --nofilesystem=home --nofilesystem=host "$APP" $P execve "$HOME/.local/bin/fps-test-hostonly" >"$T/out" 2>"$T/err"
 rc=$?
 if [ "$rc" = 127 ] && grep -q "fps-test-hostonly: No such file or directory" "$T/err" && [ ! -s "$T/out" ]; then
     ok "exclude_path ~/.local/bin: the absolute path is \"not on the host\" either: 127 + ENOENT message"
@@ -552,15 +604,15 @@ host_ok_rc "use_login_shell_path: false: a command only the login PATH has is no
 # A change of the file reaches a running app at its next query: one app
 # instance forwards fps-test-hostonly, the file changes meanwhile, a query,
 # and the same name no longer goes to the host.
-nocfg_and_go=$WORK/config/go
+nocfg_and_go=$WORK/sig/go-$APP
 setcfg
 rm -f "$nocfg_and_go"
-flatpak run --filesystem="$WORK/config:ro" "$APP" sh -c "$P execvp fps-test-hostonly
+flatpak run --filesystem="$WORK/sig:ro" "$APP" /bin/sh -c "$P execvp fps-test-hostonly
     while [ ! -e '$nocfg_and_go' ]; do sleep 0.1; done
     $(query 2) $P execvp fps-test-hostonly; echo rc=\$?" >"$T/live" 2>"$T/err" &
 live=$!
 for _ in $(seq 100); do grep -q host-only-ok "$T/live" 2>/dev/null && break; sleep 0.1; done
-setcfg "exclude_path: [~/.local/bin]"
+printf '%s\n' "$BASECFG" "exclude_path: [~/.local/bin]" >"$CFG" # a hand edit, not synced
 touch "$nocfg_and_go"
 wait "$live"
 if [ "$(tr '\n' ' ' <"$T/live")" = "host-only-ok rc=111 " ]; then
@@ -582,7 +634,7 @@ else
     bad "check with an error" "exit $rc" "$(head -c 400 "$T/out")" "stderr: $(head -c 300 "$T/err")"
 fi
 rawcfg "shims: [a, b" "exclude_path: [~/.local/bin]"
-got=$(run sh -c "$(query 3) exec $P execvp fps-test-hostonly" 2>"$T/err")
+got=$(run /bin/sh -c "$(query 3) exec $P execvp fps-test-hostonly" 2>"$T/err")
 if [ "$got" = host-only-ok ] && grep -q "ignoring the configuration" "$T/err"; then
     ok "config.yaml with a YAML syntax error: forwarded as without the file (its exclude_path ignored), with a warning"
 else
@@ -595,10 +647,11 @@ else
     bad "check: syntax error" "$(head -c 400 "$T/out")"
 fi
 
-# Back to no shims: the next app start removes them and leaves PATH.
+# Back to no shims: sync leaves only the two fixed links.
 setcfg
-expect "no shims configured again: no shim directory, PATH as without flatpark-spawn's shims" "none" \
-    sh -c '[ -e "$FLATPARK_SPAWN_SHIMS" ] && echo "exists" || case :$PATH: in *:"$FLATPARK_SPAWN_SHIMS":*) echo "in PATH" ;; *) echo none ;; esac'
+sync
+expect "no shims configured again: only flatpark-spawn and host-spawn in the shim directory" "flatpark-spawn host-spawn" \
+    /bin/sh -c 'cd "$FLATPARK_SPAWN_SHIMS" && echo *'
 
 echo "-- $APP: $pass ok, $failed failed, $skipped skipped"
 [ "$failed" = 0 ]

@@ -7,6 +7,8 @@ import (
 	"sort"
 	"testing"
 	"time"
+
+	"github.com/flatpark/flatpark-spawn/internal/names"
 )
 
 func links(t *testing.T, dir string) map[string]string {
@@ -29,7 +31,7 @@ func links(t *testing.T, dir string) map[string]string {
 func TestWriteShims(t *testing.T) {
 	root := t.TempDir()
 	dir := filepath.Join(root, "flatpark-spawn", "shims")
-	const target = "/app/lib/flatpark-spawn/bin/flatpark-spawn"
+	const target = "/home/me/.local/share/flatpak/flatpark-spawn/0.4.0/bin/flatpark-spawn"
 	if err := WriteShims(dir, target, []string{"nvim", "rg"}); err != nil {
 		t.Fatal(err)
 	}
@@ -73,7 +75,7 @@ func TestWriteShims(t *testing.T) {
 	if _, err := os.Stat(fresh); err != nil {
 		t.Error("fresh temporary directory removed")
 	}
-	// No names: no directory (enable.sh then leaves PATH alone).
+	// No names: no directory (the constructor then leaves PATH alone).
 	if err := WriteShims(dir, target, nil); err != nil {
 		t.Fatal(err)
 	}
@@ -113,47 +115,56 @@ func TestShimPaths(t *testing.T) {
 	if got := WithoutDir("/s:/usr/bin:/s/::/bin", "/s"); got != "/usr/bin::/bin" {
 		t.Errorf("WithoutDir: %q", got)
 	}
-	t.Setenv("FLATPARK_SPAWN_SHIMS", "")
-	t.Setenv("XDG_RUNTIME_DIR", "/run/user/1000")
-	t.Setenv("FLATPAK_ID", "org.x.App")
-	if got := ShimDir(); got != "/run/user/1000/app/org.x.App/flatpark-spawn/shims" {
-		t.Errorf("derived: %q", got)
-	}
 	t.Setenv("FLATPARK_SPAWN_SHIMS", "/elsewhere/shims/")
 	if got := ShimDir(); got != "/elsewhere/shims" {
 		t.Errorf("from the environment: %q", got)
 	}
+	// Nothing is derived any more: the override names it.
 	t.Setenv("FLATPARK_SPAWN_SHIMS", "")
-	t.Setenv("FLATPAK_ID", "")
+	t.Setenv("XDG_RUNTIME_DIR", "/run/user/1000")
+	t.Setenv("FLATPAK_ID", "org.x.App")
 	if got := ShimDir(); got != "" {
 		t.Errorf("unknown: %q", got)
+	}
+	t.Setenv("FLATPARK_SPAWN_CACHE", "/r/apps/org.x.App/")
+	if got := AutoShimDir(); got != "/r/apps/org.x.App/auto-"+names.Version {
+		t.Errorf("AutoShimDir: %q", got)
+	}
+	t.Setenv("FLATPARK_SPAWN_CACHE", "")
+	if got := AutoShimDir(); got != "" {
+		t.Errorf("AutoShimDir without a cache: %q", got)
 	}
 }
 
 func TestLocalPathSkipsShims(t *testing.T) {
 	root := t.TempDir()
 	shims, bin := filepath.Join(root, "shims"), filepath.Join(root, "bin")
-	for _, d := range []string{shims, bin} {
+	auto := filepath.Join(root, "auto-"+names.Version)
+	for _, d := range []string{shims, bin, auto} {
 		if err := os.Mkdir(d, 0o755); err != nil {
 			t.Fatal(err)
 		}
 	}
-	for _, f := range []string{filepath.Join(shims, "both"), filepath.Join(shims, "shimonly"), filepath.Join(bin, "both")} {
+	for _, f := range []string{filepath.Join(shims, "both"), filepath.Join(shims, "shimonly"), filepath.Join(bin, "both"),
+		filepath.Join(auto, "both"), filepath.Join(auto, "autoonly")} {
 		if err := os.WriteFile(f, []byte("#!/bin/sh\n"), 0o755); err != nil {
 			t.Fatal(err)
 		}
 	}
 	t.Setenv("FLATPARK_SPAWN_SHIMS", shims)
-	t.Setenv("PATH", shims+":"+bin)
+	t.Setenv("FLATPARK_SPAWN_CACHE", root)
+	t.Setenv("PATH", shims+":"+auto+":"+bin)
 	if p, ok := LocalPath("both"); !ok || p != filepath.Join(bin, "both") {
 		t.Errorf("both: %q %v", p, ok)
 	}
-	if p, ok := LocalPath("shimonly"); ok {
-		t.Errorf("a shim is not a local copy: %q", p)
+	for _, n := range []string{"shimonly", "autoonly"} {
+		if p, ok := LocalPath(n); ok {
+			t.Errorf("a shim is not a local copy: %q", p)
+		}
 	}
-	names, ok := ShimNames(shims)
-	sort.Strings(names)
-	if !ok || !reflect.DeepEqual(names, []string{"both", "shimonly"}) {
-		t.Errorf("ShimNames: %v %v", names, ok)
+	got, ok := ShimNames(shims)
+	sort.Strings(got)
+	if !ok || !reflect.DeepEqual(got, []string{"both", "shimonly"}) {
+		t.Errorf("ShimNames: %v %v", got, ok)
 	}
 }

@@ -1,0 +1,19 @@
+# e2e test app on org.freedesktop.Platform 26.08, as an app of any origin would be: no
+# talk-name, no extension, nothing of flatpark-spawn. The e2e switches it on
+# from the outside (flatpark-spawn enable writes its user-level override).
+# Electron BaseApp only for the zypak test.
+app-id: org.flatpark.FpsTest.Fd
+runtime: org.freedesktop.Platform
+runtime-version: '26.08'
+sdk: org.freedesktop.Sdk
+base: org.electronjs.Electron2.BaseApp
+base-version: '26.08'
+command: spawn-test
+modules:
+  - name: spawn-test
+    buildsystem: simple
+    build-commands:
+      - ./build.sh
+    sources:
+      - type: dir
+        path: ../fixtures

@@ -115,22 +115,16 @@ type Reply struct {
 	// Session fingerprints the session helper's environment (EnvHashes),
 	// so that a direct start sends only the variables that differ.
 	Session string
-	// Policy is the app's policy, the text of the sandbox's policy file
-	// (Policy.Text), with every reply but Fail.
-	Policy string
-	Msg    string
+	Msg     string
 }
 
-const fields = 8
-
-// policySep stands for the policy text's newlines on the wire (its entries
-// have no control characters: spawnconf rejects them).
-const policySep = "\x1f"
+// fields: 0.4's cleanup took the policy out of the reply (the agent writes
+// the app's policy file itself, internal/policyfile).
+const fields = 7
 
 // Encode returns the datagram.
 func (r Reply) Encode() []byte {
-	pol := strings.ReplaceAll(r.Policy, "\n", policySep)
-	return []byte(strings.Join([]string{string(r.Kind), r.Gen, r.Path, r.LoginPath, r.Shell, r.Session, pol, r.Msg}, "\n"))
+	return []byte(strings.Join([]string{string(r.Kind), r.Gen, r.Path, r.LoginPath, r.Shell, r.Session, r.Msg}, "\n"))
 }
 
 // Decode parses a datagram.
@@ -140,7 +134,7 @@ func Decode(b []byte) (Reply, error) {
 		return Reply{}, errors.New("malformed agent reply")
 	}
 	r := Reply{Kind: Kind(parts[0]), Gen: parts[1], Path: parts[2], LoginPath: parts[3], Shell: parts[4], Session: parts[5],
-		Policy: strings.ReplaceAll(parts[6], policySep, "\n"), Msg: parts[7]}
+		Msg: parts[6]}
 	switch r.Kind {
 	case Found, None, NoCwd, Fail, Report, Denied:
 		return r, nil

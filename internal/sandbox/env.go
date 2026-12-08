@@ -51,7 +51,7 @@ var dropPrefixes = []string{
 // EDITOR or PAGER of /usr/bin/vim usually means the same file on the host.
 // It is route.c's sandbox_only_prefixes (exec targets) minus /dev/fd and
 // /proc/self/fd; internal/routetest checks that the two agree.
-var envPrivate = []string{"/app", "/run/flatpak", "/run/host", "/.flatpak-info"}
+var envPrivate = []string{"/app", "/run/flatpak", "/run/host", "/var/run/flatpak", "/var/run/host", "/.flatpak-info"}
 
 // HostEnv filters the caller's environment for the host.
 func HostEnv(environ []string, tmpShared bool) map[string]string {

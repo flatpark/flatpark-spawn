@@ -35,12 +35,11 @@ void rt_reset(const char *host) {
 
 int rt_lookups(void) { return lookups; }
 
-static struct fps_ctx make(const char *path, const char *local, const char *cache_host,
+static struct fps_ctx make(const char *path, const char *cache_host,
                            const char *cache_none, const char *cwd, int tmp_shared, long long now) {
     struct fps_ctx c;
     memset(&c, 0, sizeof(c));
     c.path = path;
-    c.local_list = local;
     c.cache_host = cache_host;
     c.cache_none = cache_none;
     c.cwd = cwd;
@@ -56,10 +55,10 @@ static struct fps_ctx make(const char *path, const char *local, const char *cach
     return c;
 }
 
-int rt_route(const char *path, const char *local, const char *cache_host, const char *cache_none,
+int rt_route(const char *path, const char *cache_host, const char *cache_none,
              const char *cwd, int tmp_shared, long long now, const char *file, char **argv,
              int path_search, char *target, int target_len) {
-    struct fps_ctx c = make(path, local, cache_host, cache_none, cwd, tmp_shared, now);
+    struct fps_ctx c = make(path, cache_host, cache_none, cwd, tmp_shared, now);
     const char *t = NULL;
     int r = fps_route_exec(&c, file, argv, path_search, &t);
     snprintf(target, (size_t)target_len, "%s", t ? t : "");
@@ -67,21 +66,23 @@ int rt_route(const char *path, const char *local, const char *cache_host, const 
 }
 
 int rt_is_private(const char *path, int tmp_shared) {
-    struct fps_ctx c = make(NULL, NULL, NULL, NULL, NULL, tmp_shared, 0);
+    struct fps_ctx c = make(NULL, NULL, NULL, NULL, tmp_shared, 0);
     return fps_is_private_path(&c, path);
 }
 
 int rt_mentions_private(const char *arg, int tmp_shared) {
-    struct fps_ctx c = make(NULL, NULL, NULL, NULL, NULL, tmp_shared, 0);
+    struct fps_ctx c = make(NULL, NULL, NULL, NULL, tmp_shared, 0);
     return fps_mentions_private_path(&c, arg);
 }
 
 int rt_cache_state(const char *cache_host, const char *cache_none, long long now,
                    const char *name, int local) {
-    struct fps_ctx c = make(NULL, NULL, cache_host, cache_none, NULL, 0, now);
+    struct fps_ctx c = make(NULL, cache_host, cache_none, NULL, 0, now);
     return fps_cache_state(&c, name, local);
 }
 
 void rt_cwd_key(const char *cwd, char *out) { fps_cwd_key(cwd, out); }
 
 int rt_policy_level(const char *text) { return fps_policy_level(text); }
+
+int rt_policy_format_known(const char *text) { return fps_policy_format_known(text); }

@@ -6,8 +6,17 @@ import (
 	"testing"
 	"time"
 
+	"github.com/flatpark/flatpark-spawn/internal/names"
 	"github.com/flatpark/flatpark-spawn/internal/sandbox"
 )
+
+// TestCommandNamesMatchC: route.h spells the command's own names (route.c
+// does not include the generated names.h); they must be names.mk's.
+func TestCommandNamesMatchC(t *testing.T) {
+	if CmdName() != names.Name || CmdCompat() != names.CompatName {
+		t.Errorf("route.h: %q %q, names.mk: %q %q", CmdName(), CmdCompat(), names.Name, names.CompatName)
+	}
+}
 
 // TestTimingMatchesC: the library and the command agree on how long a
 // request to the host may take (the command gives up after

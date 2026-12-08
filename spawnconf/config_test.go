@@ -114,7 +114,7 @@ func TestErrors(t *testing.T) {
 	}
 }
 
-func TestPath(t *testing.T) {
+func TestLegacyConfigPath(t *testing.T) {
 	env := func(m map[string]string) func(string) string { return func(k string) string { return m[k] } }
 	for _, tc := range []struct {
 		env  map[string]string
@@ -123,10 +123,8 @@ func TestPath(t *testing.T) {
 		{map[string]string{"HOME": "/h"}, "/h/.config/flatpark-spawn/config.yaml"},
 		{map[string]string{"HOME": "/h", "XDG_CONFIG_HOME": "/x"}, "/x/flatpark-spawn/config.yaml"},
 		{map[string]string{"HOME": "/h", "XDG_CONFIG_HOME": "rel"}, "/h/.config/flatpark-spawn/config.yaml"},
-		{map[string]string{"HOME": "/h", "FLATPARK_SPAWN_CONFIG": "/t/c.yaml"}, "/t/c.yaml"},
-		{map[string]string{"HOME": "/h", "FLATPARK_SPAWN_CONFIG": "c.yaml"}, "/h/.config/flatpark-spawn/config.yaml"},
 	} {
-		if got := Path(env(tc.env)); got != tc.want {
+		if got := LegacyConfigPath(env(tc.env)); got != tc.want {
 			t.Errorf("%v: %s, want %s", tc.env, got, tc.want)
 		}
 	}

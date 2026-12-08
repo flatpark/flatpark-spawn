@@ -195,7 +195,7 @@ func TestAllows(t *testing.T) {
 
 func TestValidAppID(t *testing.T) {
 	for id, want := range map[string]bool{
-		"com.visualstudio.code": true, "org.flatpark.SpawnE2E.Fd": true, "io.github.a_b.C-d": true,
+		"com.visualstudio.code": true, "org.flatpark.FpsE2E.Fd": true, "io.github.a_b.C-d": true,
 		"com.example": false, "com..x": false, "com.1x.y": false, "com.a-b.c": false, "a/b.c.d": false,
 		"": false, "com.example.App ": false, strings.Repeat("a.", 128) + "b": false,
 	} {
@@ -208,31 +208,78 @@ func TestValidAppID(t *testing.T) {
 func TestHostPaths(t *testing.T) {
 	env := func(m map[string]string) func(string) string { return func(k string) string { return m[k] } }
 	for _, tc := range []struct {
-		env           map[string]string
-		config, state string
+		env  map[string]string
+		root string
 	}{
-		// On the host.
-		{map[string]string{"HOME": "/h"}, "/h/.config/flatpark-spawn/config.yaml", "/h/.local/state/flatpark-spawn"},
-		{map[string]string{"HOME": "/h", "XDG_CONFIG_HOME": "/c", "XDG_STATE_HOME": "/s", "HOST_XDG_STATE_HOME": "/no"},
-			"/c/flatpark-spawn/config.yaml", "/s/flatpark-spawn"},
-		// In a sandbox: XDG_* are the app's own, HOST_XDG_* the host's.
-		{map[string]string{"HOME": "/h", "FLATPAK_ID": "com.a.B", "XDG_CONFIG_HOME": "/h/.var/app/com.a.B/config",
-			"XDG_STATE_HOME": "/h/.var/app/com.a.B/.local/state"},
-			"/h/.config/flatpark-spawn/config.yaml", "/h/.local/state/flatpark-spawn"},
-		{map[string]string{"HOME": "/h", "FLATPAK_ID": "com.a.B", "HOST_XDG_CONFIG_HOME": "/hc", "HOST_XDG_STATE_HOME": "/hs"},
-			"/hc/flatpark-spawn/config.yaml", "/hs/flatpark-spawn"},
-		// The overrides, inside and out.
-		{map[string]string{"HOME": "/h", "FLATPAK_ID": "com.a.B", "FLATPARK_SPAWN_CONFIG": "/t/c.yaml", "FLATPARK_SPAWN_STATE": "/t/state/"},
-			"/t/c.yaml", "/t/state"},
-		{map[string]string{"HOME": "/h", "FLATPARK_SPAWN_STATE": "rel"}, "/h/.config/flatpark-spawn/config.yaml", "/h/.local/state/flatpark-spawn"},
+		// On the host: the Flatpak user directory's flatpark-spawn/.
+		{map[string]string{"HOME": "/h"}, "/h/.local/share/flatpak/flatpark-spawn"},
+		{map[string]string{"HOME": "/h", "XDG_DATA_HOME": "/d", "HOST_XDG_DATA_HOME": "/no"}, "/d/flatpak/flatpark-spawn"},
+		{map[string]string{"HOME": "/h", "XDG_DATA_HOME": "/d", "FLATPAK_USER_DIR": "/u/"}, "/u/flatpark-spawn"},
+		{map[string]string{"HOME": "/h", "XDG_DATA_HOME": "rel"}, "/h/.local/share/flatpak/flatpark-spawn"},
+		// In a sandbox: XDG_DATA_HOME is the app's own, HOST_XDG_DATA_HOME
+		// the host's.
+		{map[string]string{"HOME": "/h", "FLATPAK_ID": "com.a.B", "XDG_DATA_HOME": "/h/.var/app/com.a.B/data"},
+			"/h/.local/share/flatpak/flatpark-spawn"},
+		{map[string]string{"HOME": "/h", "FLATPAK_ID": "com.a.B", "HOST_XDG_DATA_HOME": "/hd"}, "/hd/flatpak/flatpark-spawn"},
+		// FLATPARK_SPAWN_ROOT, inside and out; only absolute.
+		{map[string]string{"HOME": "/h", "FLATPAK_ID": "com.a.B", "FLATPARK_SPAWN_ROOT": "/t/root/"}, "/t/root"},
+		{map[string]string{"HOME": "/h", "FLATPARK_SPAWN_ROOT": "rel"}, "/h/.local/share/flatpak/flatpark-spawn"},
 	} {
 		p := HostPaths(env(tc.env))
-		if p.Config != tc.config || p.State != tc.state {
-			t.Errorf("%v: %+v, want %s %s", tc.env, p, tc.config, tc.state)
+		want := Paths{Root: tc.root, Config: tc.root + "/config.yaml", State: tc.root}
+		if p != want {
+			t.Errorf("%v: %+v, want %+v", tc.env, p, want)
 		}
-		if _, sandboxed := tc.env["FLATPAK_ID"]; !sandboxed && (StatePath(env(tc.env)) != tc.state || Path(env(tc.env)) != tc.config) {
-			t.Errorf("%v: StatePath/Path differ from HostPaths on the host", tc.env)
+		if Path(env(tc.env)) != want.Config || RootPath(env(tc.env)) != tc.root {
+			t.Errorf("%v: Path/RootPath differ from HostPaths", tc.env)
 		}
+		if f := p.StatusFile("com.a.B"); f != tc.root+"/status/com.a.B.json" {
+			t.Errorf("%v: status file %s", tc.env, f)
+		}
+	}
+}
+
+func TestMigrateConfig(t *testing.T) {
+	dir := t.TempDir()
+	m := map[string]string{"HOME": dir, "XDG_CONFIG_HOME": filepath.Join(dir, "cfg"), "XDG_DATA_HOME": filepath.Join(dir, "data")}
+	env := func(k string) string { return m[k] }
+	legacy := filepath.Join(dir, "cfg", "flatpark-spawn", "config.yaml")
+	root := filepath.Join(dir, "data", "flatpak", "flatpark-spawn")
+	if moved, err := MigrateConfig(env); moved || err != nil {
+		t.Fatalf("nothing to move: %v %v", moved, err)
+	}
+	if err := os.MkdirAll(filepath.Dir(legacy), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(legacy, []byte("default: full\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Not with FLATPARK_SPAWN_ROOT (a test's ROOT), not in a sandbox.
+	for _, k := range []string{"FLATPARK_SPAWN_ROOT", "FLATPAK_ID"} {
+		m[k] = "/x"
+		if moved, _ := MigrateConfig(env); moved {
+			t.Errorf("moved with %s", k)
+		}
+		delete(m, k)
+	}
+	if moved, err := MigrateConfig(env); !moved || err != nil {
+		t.Fatalf("move: %v %v", moved, err)
+	}
+	if b, _ := os.ReadFile(filepath.Join(root, "config.yaml")); string(b) != "default: full\n" {
+		t.Errorf("ROOT/config.yaml: %q", b)
+	}
+	if _, err := os.Stat(legacy + ".moved"); err != nil {
+		t.Error(err)
+	}
+	// A ROOT/config.yaml already there wins; the old file stays.
+	if err := os.WriteFile(legacy, []byte("default: off\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if moved, _ := MigrateConfig(env); moved {
+		t.Error("moved over an existing file")
+	}
+	if b, _ := os.ReadFile(legacy); string(b) != "default: off\n" {
+		t.Error("the old file changed")
 	}
 }
 

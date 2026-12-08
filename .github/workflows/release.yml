@@ -23,14 +23,21 @@ jobs:
       - uses: actions/setup-go@v6
         with:
           go-version-file: go.mod
-      # The tarball org.flatpark.Spawn downloads as extra-data:
+      # The only release artifact, which Parkland and rpak carry and
+      # deploy below ROOT/<version>/ (README, The switch and the payload):
       # flatpark-spawn-<version>-<arch>.tar.gz with bin/flatpark-spawn
       # (static Go), lib/libflatpark-spawn.so (glibc <= the cap checked by
-      # lint), enable.sh and LICENSE.
+      # lint), share/fish/vendor_functions.d/ (fish's fallback), VERSION
+      # and LICENSE.
       - run: make check-gen lint test payload GO=go GOFMT=gofmt ARCH=${{ matrix.arch }}
       - run: |
           v=${GITHUB_REF_NAME#v}
-          test -f ".build/dist/flatpark-spawn-$v-${{ matrix.arch }}.tar.gz"
+          t=".build/dist/flatpark-spawn-$v-${{ matrix.arch }}.tar.gz"
+          test -f "$t"
+          test "$(tar xzOf "$t" VERSION)" = "$v"
+          for f in bin/flatpark-spawn lib/libflatpark-spawn.so share/fish/vendor_functions.d/fish_command_not_found.fish; do
+            tar tzf "$t" "$f" >/dev/null
+          done
       - uses: actions/upload-artifact@v5
         with:
           name: payload-${{ matrix.arch }}
@@ -45,7 +52,7 @@ jobs:
           pattern: payload-*
           merge-multiple: true
           path: dist
-      # sha256 and size are what org.flatpark.Spawn.yml's extra-data pins.
+      # sha256 and size are what Parkland's manifest and rpak's go:embed pin.
       - run: |
           cd dist
           sha256sum flatpark-spawn-*.tar.gz | tee SHA256SUMS
