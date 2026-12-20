@@ -17,10 +17,10 @@ jobs:
             runner: ubuntu-24.04-arm
     runs-on: ${{ matrix.runner }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0 # git describe for the version
-      - uses: actions/setup-go@v6
+      - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
       # The only release artifact, which Parkland and rpak carry and
@@ -38,7 +38,7 @@ jobs:
           for f in bin/flatpark-spawn lib/libflatpark-spawn.so share/fish/vendor_functions.d/fish_command_not_found.fish; do
             tar tzf "$t" "$f" >/dev/null
           done
-      - uses: actions/upload-artifact@v5
+      - uses: actions/upload-artifact@v7
         with:
           name: payload-${{ matrix.arch }}
           path: .build/dist/*.tar.gz
@@ -47,7 +47,7 @@ jobs:
     needs: payload
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/download-artifact@v5
+      - uses: actions/download-artifact@v8
         with:
           pattern: payload-*
           merge-multiple: true
