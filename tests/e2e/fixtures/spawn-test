@@ -1,0 +1,5 @@
+#!/bin/sh
+# The test app's launcher: an ordinary one, nothing of gate.
+set -eu
+[ "$#" -gt 0 ] || set -- sh
+exec "$@"

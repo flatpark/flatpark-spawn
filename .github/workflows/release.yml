@@ -1,0 +1,65 @@
+name: release
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  payload:
+    strategy:
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0 # git describe for the version
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      # The only release artifact, which Parkland and rpak carry and
+      # deploy below ROOT/<version>/ (README, The switch and the payload):
+      # gate-<version>-<arch>.tar.gz with bin/gate
+      # (static Go), lib/libgate.so (glibc <= the cap checked by
+      # lint), share/fish/vendor_functions.d/ (fish's fallback), VERSION
+      # and LICENSE.
+      - run: make check-gen lint test payload GO=go GOFMT=gofmt ARCH=${{ matrix.arch }}
+      - run: |
+          v=${GITHUB_REF_NAME#v}
+          t=".build/dist/gate-$v-${{ matrix.arch }}.tar.gz"
+          test -f "$t"
+          test "$(tar xzOf "$t" VERSION)" = "$v"
+          for f in bin/gate lib/libgate.so share/fish/vendor_functions.d/fish_command_not_found.fish; do
+            tar tzf "$t" "$f" >/dev/null
+          done
+      - uses: actions/upload-artifact@v7
+        with:
+          name: payload-${{ matrix.arch }}
+          path: .build/dist/*.tar.gz
+
+  release:
+    needs: payload
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: payload-*
+          merge-multiple: true
+          path: dist
+      # sha256 and size are what Parkland's manifest and rpak's go:embed pin.
+      - run: |
+          cd dist
+          sha256sum gate-*.tar.gz | tee SHA256SUMS
+          stat -c '%s %n' gate-*.tar.gz | tee SIZES
+      - name: Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >
+          gh release create "$GITHUB_REF_NAME" dist/gate-*.tar.gz dist/SHA256SUMS dist/SIZES
+          --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes
