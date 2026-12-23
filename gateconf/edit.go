@@ -19,7 +19,9 @@ import (
 // The operations: set or clear default: (SetLevel, ClearLevel with app
 // ""), set or clear apps.<id>.level (clearing: the app follows default:
 // again), add a name to or remove one from forward, local or shims, global
-// (app "") or of one app (Add, Remove), and remove apps.<id> as a whole
+// (app "") or of one app (Add, Remove), add a directory to or remove one
+// from include_path or exclude_path (Add, Remove with app ""), set
+// use_login_shell_path (UseLogin), and remove apps.<id> as a whole
 // (DeleteApp). For an app:
 //   - Remove of a name the app inherits from the global list writes
 //     "-name" in the app's list; of a name the app lists itself, deletes
@@ -45,16 +47,19 @@ const (
 	OpAdd
 	OpRemove
 	OpDeleteApp
+	OpUseLogin
 )
 
 // Op is one change. App "" is the global settings (default: for the
-// level); List is KeyForward, KeyLocal or KeyShims.
+// level); List is KeyForward, KeyLocal, KeyShims or, global only,
+// KeyInclude or KeyExclude, whose Name is a directory. On is UseLogin's.
 type Op struct {
 	Kind  OpKind
 	App   string
 	Level Level
 	List  string
 	Name  string
+	On    bool
 }
 
 // SetLevel sets apps.<app>.level, or default: when app is "".
@@ -64,8 +69,11 @@ func SetLevel(app string, l Level) Op { return Op{Kind: OpSetLevel, App: app, Le
 // default: itself when app is "" (level fallback).
 func ClearLevel(app string) Op { return Op{Kind: OpClearLevel, App: app} }
 
+// UseLogin sets use_login_shell_path.
+func UseLogin(on bool) Op { return Op{Kind: OpUseLogin, On: on} }
+
 // Add adds name to a list (KeyForward, KeyLocal, KeyShims) of app, or to a
-// global list when app is "" (local, shims).
+// global list when app is "" (local, shims, include_path, exclude_path).
 func Add(app, list, name string) Op { return Op{Kind: OpAdd, App: app, List: list, Name: name} }
 
 // Remove takes name out of a list of app, or of a global list.
@@ -77,6 +85,9 @@ func DeleteApp(app string) Op { return Op{Kind: OpDeleteApp, App: app} }
 // where is "default"/"apps.<id>.level" and the like, for messages.
 func (o Op) where() string {
 	key := o.List
+	if o.Kind == OpUseLogin {
+		return KeyUseLogin
+	}
 	if o.Kind == OpSetLevel || o.Kind == OpClearLevel {
 		key = KeyLevel
 		if o.App == "" {
@@ -104,6 +115,8 @@ func (o Op) String() string {
 		return o.where() + "-=" + o.Name
 	case OpDeleteApp:
 		return "delete " + o.where()
+	case OpUseLogin:
+		return fmt.Sprintf("%s=%t", o.where(), o.On)
 	}
 	return fmt.Sprintf("op %d", int(o.Kind))
 }
@@ -373,6 +386,10 @@ func (o Op) check(home string) error {
 			return fmt.Errorf("unknown level %q", o.Level)
 		}
 	case OpClearLevel:
+	case OpUseLogin:
+		if o.App != "" {
+			return errors.New("use_login_shell_path is global")
+		}
 	case OpDeleteApp:
 		if o.App == "" {
 			return errors.New("no app id")
@@ -393,8 +410,15 @@ func (o Op) check(home string) error {
 			if msg := nameEntry(o.Name, false); msg != "" {
 				return fmt.Errorf("%q%s", o.Name, msg)
 			}
+		case KeyInclude, KeyExclude:
+			if o.App != "" {
+				return fmt.Errorf("%s is global", o.List)
+			}
+			if _, msg := absPath(o.Name, home); msg != "" {
+				return fmt.Errorf("%q %s", o.Name, msg)
+			}
 		default:
-			return fmt.Errorf("unknown list %q (forward, local, shims)", o.List)
+			return fmt.Errorf("unknown list %q (forward, local, shims, include_path, exclude_path)", o.List)
 		}
 	default:
 		return errors.New("unknown operation")
@@ -508,6 +532,15 @@ func (e *editor) plan(op Op, t *text) (Change, []step) {
 		delete(e.cfg.Apps, id)
 		ch.Text = fmt.Sprintf("apps.%s: removed", id)
 		return ch, []step{deleteKey([]string{KeyApps, id})}
+	case op.Kind == OpUseLogin:
+		if e.cfg.UseLoginShellPath == op.On {
+			return noop(op, "%s is %t already", w, op.On)
+		}
+		e.cfg.UseLoginShellPath = op.On
+		ch.Text = fmt.Sprintf("%s: %t → %t", w, !op.On, op.On)
+		return ch, []step{setScalar([]string{KeyUseLogin}, fmt.Sprint(op.On))}
+	case op.List == KeyInclude || op.List == KeyExclude:
+		return e.planDirs(op, ch)
 	case id == "":
 		return e.planGlobalList(op, ch)
 	case op.List == KeyForward:
@@ -584,6 +617,39 @@ func (e *editor) planGlobalList(op Op, ch Change) (Change, []step) {
 	*l = without(*l, op.Name)
 	ch.Text = fmt.Sprintf("%s: - %s", op.List, op.Name)
 	return ch, []step{listRemove(path, equals(op.Name))}
+}
+
+// planDirs: include_path and exclude_path, whose entries are compared as
+// absolute, cleaned paths and written as given (~/bin stays so). Parse
+// keeps repeated ones: removing takes them all.
+func (e *editor) planDirs(op Op, ch Change) (Change, []step) {
+	l := &e.cfg.IncludePath
+	if op.List == KeyExclude {
+		l = &e.cfg.ExcludePath
+	}
+	dir, _ := absPath(op.Name, e.home)
+	path := []string{op.List}
+	if op.Kind == OpAdd {
+		if contains(*l, dir) {
+			return noop(op, "%s has %s already", op.List, op.Name)
+		}
+		*l = append(*l, dir)
+		ch.Text = fmt.Sprintf("%s: + %s", op.List, op.Name)
+		return ch, []step{listAdd(path, quote(op.Name))}
+	}
+	var steps []step
+	match := func(raw string) bool { d, msg := absPath(raw, e.home); return msg == "" && d == dir }
+	for _, d := range *l {
+		if d == dir {
+			steps = append(steps, listRemove(path, match))
+		}
+	}
+	if len(steps) == 0 {
+		return noop(op, "%s has no %s", op.List, op.Name)
+	}
+	*l = without(*l, dir)
+	ch.Text = fmt.Sprintf("%s: - %s", op.List, op.Name)
+	return ch, steps
 }
 
 func (e *editor) planForward(op Op, ch Change, app App) (Change, []step) {

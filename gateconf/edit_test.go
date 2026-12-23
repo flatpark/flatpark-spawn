@@ -562,3 +562,38 @@ func TestEffect(t *testing.T) {
 		}
 	}
 }
+
+// The search path's keys: directories are compared cleaned and with ~/
+// expanded, written as given; the comments stay.
+func TestEditSearchPath(t *testing.T) {
+	src := "# mine\ninclude_path:\n  - ~/bin # tools\n  - /opt/a/\n  - /home/u/bin\nshims: [git]\n"
+	edit := func(src string, ops ...Op) (string, Result) {
+		t.Helper()
+		out, res, err := EditBytes("c", []byte(src), true, "/home/u", ops...)
+		if err != nil {
+			t.Fatalf("%v: %v", ops, err)
+		}
+		return string(out), res
+	}
+	out, res := edit(src, Add("", KeyInclude, "~/go/bin"), Add("", KeyExclude, "/snap/bin"), UseLogin(false))
+	if want := "# mine\ninclude_path:\n  - ~/bin # tools\n  - /opt/a/\n  - /home/u/bin\n  - ~/go/bin\nshims: [git]\nexclude_path: [/snap/bin]\nuse_login_shell_path: false\n"; out != want {
+		t.Errorf("add:\n%s\nwant\n%s", out, want)
+	}
+	if a := res.After; a.UseLoginShellPath || !reflect.DeepEqual(a.IncludePath, []string{"/home/u/bin", "/opt/a", "/home/u/bin", "/home/u/go/bin"}) {
+		t.Errorf("after: %+v", a)
+	}
+	// Both entries of the same directory go.
+	out, _ = edit(src, Remove("", KeyInclude, "/home/u/bin"), UseLogin(true), Add("", KeyInclude, "/opt/a"))
+	if want := "# mine\ninclude_path:\n  - /opt/a/\nshims: [git]\n"; out != want {
+		t.Errorf("remove:\n%s\nwant\n%s", out, want)
+	}
+	out, _ = edit(out, Remove("", KeyInclude, "/opt/a"), Add("", KeyInclude, "/opt/b"))
+	if want := "# mine\ninclude_path: [/opt/b]\nshims: [git]\n"; out != want {
+		t.Errorf("empty and add:\n%s\nwant\n%s", out, want)
+	}
+	for _, op := range []Op{Add("", KeyInclude, "bin"), Add("", KeyExclude, "~x/bin"), Add("org.example.App", KeyInclude, "/opt"), {Kind: OpUseLogin, App: "org.example.App"}} {
+		if _, _, err := EditBytes("c", []byte(src), true, "/home/u", op); !errors.Is(err, ErrBadOp) {
+			t.Errorf("%v: %v", op, err)
+		}
+	}
+}
