@@ -25,7 +25,7 @@ In [Parkland](https://github.com/flatpark/parkland): the app's gate switch. Or
 on the host, from the release tarball:
 
 ```sh
-mkdir -p ~/opt/gate && tar -xzf gate-0.1.1-x86_64.tar.gz -C ~/opt/gate
+mkdir -p ~/opt/gate && tar -xzf gate-0.1.2-x86_64.tar.gz -C ~/opt/gate
 ~/opt/gate/bin/gate enable com.visualstudio.code
 ```
 
