@@ -559,11 +559,12 @@ func TestCheckAndGC(t *testing.T) {
 	os.Chtimes(stale, old, old)
 	os.MkdirAll(filepath.Join(d.AppDir(app), "shims-0.4.0"), 0o755)
 	os.MkdirAll(filepath.Join(d.AppDir(app), ".auto-0.4.0.12-34"), 0o755)
-	removed, err := d.GC()
+	removed, err := d.GC(nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Kept: 0.3.9 (in use), 0.4.1 and 0.4.2 (the newest two). Removed: 0.4.0.
+	// Not known what runs: kept 0.3.9 (in use), 0.4.1 and 0.4.2 (the
+	// newest two). Removed: 0.4.0.
 	if vs, _ := d.Versions(); !reflect.DeepEqual(vs, []string{"0.3.9", "0.4.1", "0.4.2"}) {
 		t.Errorf("after GC: %v (removed %v)", vs, removed)
 	}

@@ -87,16 +87,18 @@ func (d *Deploy) Check() ([]Problem, error) {
 	return out, nil
 }
 
-// keepVersions: GC keeps this many of the newest payloads even when no
-// override names them (an app started before an upgrade may still use
-// the one before).
+// keepVersions: when what the running sandboxes use is not known (a nil
+// *Running), GC keeps this many of the newest payloads even when no
+// override names them: an app started before an upgrade may still use
+// the one before.
 const keepVersions = 2
 
-// GC removes the payloads no override points at, except the newest two,
-// with the apps' shims and automatic shims of those versions, and
-// temporary directories left by runs that died. It returns what it
-// removed.
-func (d *Deploy) GC() ([]string, error) {
+// GC removes the payloads no override points at and no running sandbox
+// names (running; nil when not known: then the newest two stay), except
+// the newest, with the apps' shims and automatic shims of those
+// versions, and temporary directories left by runs that died. It
+// returns what it removed.
+func (d *Deploy) GC(running *Running) ([]string, error) {
 	apps, err := d.Enabled()
 	if err != nil {
 		return nil, err
@@ -109,9 +111,13 @@ func (d *Deploy) GC() ([]string, error) {
 	for _, a := range apps {
 		used[a.Version] = true
 	}
+	newest := 1
+	if running == nil {
+		newest = keepVersions
+	}
 	keep := map[string]bool{}
 	for i, v := range versions {
-		if used[v] || i >= len(versions)-keepVersions {
+		if used[v] || i >= len(versions)-newest || running.Names(d, v) {
 			keep[v] = true
 		}
 	}
